@@ -1,0 +1,8 @@
+{
+  "id": "omi-live-rag",
+  "name": "omi-live-rag",
+  "version": "0.1.0",
+  "description": "Omi wearable real-time RAG — receives transcript webhooks, queries local sidecar, sends silent Telegram messages",
+  "entry": "src/index.js",
+  "configSchema": {}
+}
