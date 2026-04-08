@@ -1,54 +1,31 @@
 /**
  * Omi Live RAG Plugin for OpenClaw
  *
- * Registers an HTTP route to receive Omi real-time transcript webhooks.
- * On each webhook:
- *   1. Extract segment texts
- *   2. POST to local Python RAG sidecar
- *   3. If match found, send silent Telegram message
+ * Dumb-pipe forwarder. Each Omi webhook is exploded into per-segment POSTs
+ * against the sidecar's /segment endpoint. The sidecar owns all trigger
+ * detection, listening windows, distillation, matching, and Telegram
+ * delivery. This plugin does not call /match, does not hold any state,
+ * and does not send Telegram messages.
+ *
+ * See docs/planning/build-plan.md §Session 1 and US-003 in
+ * docs/planning/backlog-triggers.md for the architecture split.
  */
 
 const SIDECAR_URL = process.env.OMI_SIDECAR_URL || "http://127.0.0.1:8042";
-const TELEGRAM_CHAT_ID = process.env.OMI_TELEGRAM_CHAT_ID || "";
-const TELEGRAM_BOT_TOKEN = process.env.OMI_TELEGRAM_BOT_TOKEN || "";
 const WEBHOOK_PATH = "/omi/transcript";
-
-/**
- * Send a silent Telegram message via Bot API directly.
- */
-async function sendTelegramDirect(chatId, text, botToken) {
-  const resp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: text,
-      disable_notification: true,
-    }),
-    signal: AbortSignal.timeout(5000),
-  });
-  if (!resp.ok) {
-    const body = await resp.text();
-    throw new Error(`Telegram API ${resp.status}: ${body}`);
-  }
-  return resp.json();
-}
+const SEGMENT_FORWARD_TIMEOUT_MS = 3000;
 
 export default function register(api) {
   const { logger } = api;
 
   logger.info(`[omi-rag] Registering webhook at ${WEBHOOK_PATH}`);
-
-  if (!TELEGRAM_CHAT_ID || !TELEGRAM_BOT_TOKEN) {
-    logger.warn("[omi-rag] OMI_TELEGRAM_CHAT_ID or OMI_TELEGRAM_BOT_TOKEN not set — messages will not be delivered");
-  }
+  logger.info(`[omi-rag] Forwarding segments to ${SIDECAR_URL}/segment`);
 
   api.registerHttpRoute({
     path: WEBHOOK_PATH,
     auth: "plugin", // we handle auth ourselves (Omi doesn't use OpenClaw tokens)
     match: "exact",
     handler: async (req, res) => {
-      // Only accept POST
       if (req.method !== "POST") {
         res.writeHead(405, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Method not allowed" }));
@@ -58,11 +35,9 @@ export default function register(api) {
       const t0 = Date.now();
 
       try {
-        // Read body
         const body = await readBody(req);
         const payload = JSON.parse(body);
 
-        // Extract text from Omi segments
         const segments = payload.segments || [];
         if (segments.length === 0) {
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -70,45 +45,60 @@ export default function register(api) {
           return true;
         }
 
-        const text = segments.map((s) => s.text).filter(Boolean).join(" ");
-        if (!text.trim()) {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ status: "ok", skipped: "empty_text" }));
-          return true;
-        }
-
-        logger.info(`[omi-rag] Received ${segments.length} segments, ${text.length} chars`);
-
-        // Call sidecar
-        const sidecarResult = await callSidecar(text);
-
-        if (sidecarResult && sidecarResult.match) {
-          // Send silent Telegram message
-          if (TELEGRAM_CHAT_ID && TELEGRAM_BOT_TOKEN) {
-            try {
-              await sendTelegramDirect(TELEGRAM_CHAT_ID, sidecarResult.match, TELEGRAM_BOT_TOKEN);
-              logger.info(
-                `[omi-rag] Sent match (score=${sidecarResult.score}) in ${Date.now() - t0}ms`
-              );
-            } catch (tgErr) {
-              logger.error(`[omi-rag] Telegram send failed: ${tgErr.message}`);
+        // Forward each segment individually so the sidecar rolling buffer
+        // sees per-segment granularity (with speaker + is_user flags intact).
+        // We do NOT batch-join the text here — diarization happens sidecar-side.
+        let forwarded = 0;
+        let failed = 0;
+        for (const seg of segments) {
+          if (!seg || typeof seg.text !== "string" || !seg.text.trim()) continue;
+          try {
+            const resp = await fetch(`${SIDECAR_URL}/segment`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                timestamp: typeof seg.start === "number" ? seg.start : null,
+                text: seg.text,
+                is_user: seg.is_user === true,
+                speaker: typeof seg.speaker === "string" ? seg.speaker : null,
+              }),
+              signal: AbortSignal.timeout(SEGMENT_FORWARD_TIMEOUT_MS),
+            });
+            if (resp.ok) {
+              forwarded++;
+            } else {
+              failed++;
+              logger.warn(`[omi-rag] Sidecar /segment returned ${resp.status}`);
             }
+          } catch (segErr) {
+            // Keep forwarding remaining segments — don't let one sidecar hiccup
+            // drop the whole batch.
+            failed++;
+            logger.error(`[omi-rag] Sidecar /segment failed: ${segErr.message}`);
           }
-        } else {
-          logger.info(`[omi-rag] No match (${Date.now() - t0}ms)`);
         }
 
+        logger.info(
+          `[omi-rag] Forwarded ${forwarded}/${segments.length} segments (${failed} failed) in ${Date.now() - t0}ms`
+        );
+
+        // Always 200 to Omi so it doesn't retry the webhook. Sidecar failures
+        // are the sidecar's problem to surface in its own logs.
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
             status: "ok",
-            match: sidecarResult?.match || null,
+            forwarded,
+            failed,
+            total: segments.length,
             e2e_ms: Date.now() - t0,
           })
         );
       } catch (err) {
         logger.error(`[omi-rag] Webhook error: ${err.message}`);
-        res.writeHead(200, { "Content-Type": "application/json" }); // 200 to Omi so it doesn't retry
+        // Even on parse/body errors, respond 200 so Omi does not retry with
+        // the same bad payload. The sidecar is unaffected.
+        res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ status: "error", error: err.message }));
       }
 
@@ -116,32 +106,14 @@ export default function register(api) {
     },
   });
 
-  logger.info("[omi-rag] Plugin registered");
+  logger.info("[omi-rag] Plugin registered (dumb-pipe forwarder, no Telegram, no /match)");
 }
 
 /**
- * Call the Python RAG sidecar /match endpoint.
+ * Read the full request body as a string. Caps at 256KB — Omi segments are
+ * small, but the safety net keeps a pathological client from eating memory.
  */
-async function callSidecar(text) {
-  const url = `${SIDECAR_URL}/match`;
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, top_k: 1 }),
-    signal: AbortSignal.timeout(5000),
-  });
-
-  if (!resp.ok) {
-    throw new Error(`Sidecar returned ${resp.status}`);
-  }
-
-  return resp.json();
-}
-
-/**
- * Read the full request body as a string.
- */
-const MAX_BODY_BYTES = 1024 * 256; // 256KB — Omi segments are small
+const MAX_BODY_BYTES = 1024 * 256;
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
