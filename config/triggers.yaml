@@ -1,0 +1,65 @@
+# Omi RAG trigger configuration
+#
+# Two trigger classes:
+#   - class_a: natural networking questions ("listen mode"). When Michael says
+#     one of these, the sidecar opens a listening window and waits for the
+#     other person's response before firing a match.
+#   - class_b: direct invocations ("act mode"). When Michael says one of these,
+#     the sidecar snapshots the last ~120s of rolling buffer immediately and
+#     fires a match.
+#
+# Per-phrase `fuzzy_threshold` overrides the default in `settings`. Use a
+# higher threshold (e.g. 90) for phrases that risk false-positives on common
+# speech; lower (e.g. 80) for deliberately loose matching.
+#
+# The sidecar hot-reloads this file every 30 seconds by polling mtime. A
+# malformed YAML edit is rejected (old config is kept) — see sidecar logs.
+
+class_a:
+  - phrase: "what do you do"
+  - phrase: "so what are you working on"
+  - phrase: "what are you working on now"
+  - phrase: "what brings you here"
+  - phrase: "tell me about yourself"
+  - phrase: "what are you up to these days"
+  - phrase: "what's your focus right now"
+  - phrase: "what are you excited about"
+  - phrase: "what's the latest with you"
+  - phrase: "what's your story"
+  - phrase: "what are you looking for"
+  - phrase: "what do you need"
+
+class_b:
+  - phrase: "what's up what's up"
+  - phrase: "let me think who"
+  - phrase: "who do I know"
+  - phrase: "i know someone"
+  - phrase: "find me a"
+  - phrase: "who can I introduce"
+  - phrase: "boardy boardy"
+    bypass_cooldown: true
+
+settings:
+  # --- Trigger detection (Epic 2) ---
+  fuzzy_threshold: 85              # rapidfuzz partial_ratio minimum for a match
+  substantial_portion_ratio: 0.4   # trigger must be >=40% of segment tokens, OR...
+  short_standalone_tokens: 12      # ...segment is <=12 tokens total, OR...
+  # ...trigger is the final clause after ,/./;  (handled in code)
+
+  # --- Listening window (Class A, Epic 3) ---
+  listening_window_max_s: 45       # hard cap from trigger fire
+  listening_window_silence_s: 4    # close window after this much silence
+  listening_window_min_content_s: 8  # but only if this much non-user content accumulated
+
+  # --- Cooldowns (Epic 2) ---
+  cooldown_class_s: 20             # suppress same-class fires within this window
+  cooldown_global_s: 8             # suppress any-class fires within this window
+
+  # --- Distillation + confidence gate (Epic 3/4) ---
+  confidence_floor: 0.55           # Gemma distillation confidence minimum
+  distill_timeout_s: 2.0           # httpx timeout on Gemma distillation call
+  distill_max_context_tokens: 1500 # cap on input tokens to Gemma (drop oldest)
+
+  # --- Rolling buffer + session (Epic 1) ---
+  buffer_window_s: 120             # keep segments this old in rolling buffer
+  session_idle_timeout_s: 300      # new session after this much silence

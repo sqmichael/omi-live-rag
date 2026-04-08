@@ -22,8 +22,8 @@ from pathlib import Path
 
 import faiss
 import numpy as np
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, ValidationError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -40,6 +40,7 @@ VECTOR_MAP_PATH = os.environ.get("OMI_VECTOR_MAP_PATH", os.path.expanduser("~/om
 PEOPLE_INDEX_PATH = os.environ.get("OMI_PEOPLE_INDEX_PATH", os.path.expanduser("~/omi-live-rag/data/faiss_people.index"))
 PEOPLE_METADATA_PATH = os.environ.get("OMI_PEOPLE_METADATA_PATH", os.path.expanduser("~/omi-live-rag/data/people_metadata.json"))
 PEOPLE_VECTOR_MAP_PATH = os.environ.get("OMI_PEOPLE_VECTOR_MAP_PATH", os.path.expanduser("~/omi-live-rag/data/people_vector_map.json"))
+LINKEDIN_MAP_PATH = os.environ.get("OMI_LINKEDIN_MAP_PATH", os.path.expanduser("~/omi-live-rag/data/linkedin_urls.json"))
 
 ZILLIZ_URI = os.environ.get("OMI_ZILLIZ_URI", os.environ.get("ZILLIZ_URI", ""))
 ZILLIZ_TOKEN = os.environ.get("OMI_ZILLIZ_TOKEN", os.environ.get("ZILLIZ_TOKEN", ""))
@@ -50,6 +51,40 @@ OLLAMA_URL = os.environ.get("OMI_OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OMI_OLLAMA_MODEL", "gemma4:e2b")
 TOPIC_EXTRACTION = os.environ.get("OMI_TOPIC_EXTRACTION", "true").lower() == "true"
 LOG_PATH = os.environ.get("OMI_LOG_PATH", os.path.expanduser("~/omi-live-rag/logs/latency.jsonl"))
+
+# --- Trigger pipeline config (Epic 1 / US-001, US-002) ---
+TRIGGER_CONFIG_PATH = os.environ.get(
+    "OMI_TRIGGER_CONFIG_PATH",
+    os.path.expanduser("~/omi-live-rag/config/triggers.yaml"),
+)
+TRIGGER_CONFIG_POLL_INTERVAL_S = float(os.environ.get("OMI_TRIGGER_CONFIG_POLL_S", "30"))
+DEBUG_ENDPOINTS = os.environ.get("OMI_DEBUG_ENDPOINTS", "false").lower() == "true"
+
+# Fallback defaults merged into whatever triggers.yaml provides. Anything in
+# triggers.yaml's `settings` block overrides these. Keep in sync with the
+# same block in config/triggers.yaml (that file is the source of truth for
+# deployments; this dict just guarantees the sidecar starts sanely if the
+# config is missing, malformed, or partially specified).
+DEFAULT_TRIGGER_SETTINGS: dict = {
+    # Trigger detection (Epic 2)
+    "fuzzy_threshold": 85,
+    "substantial_portion_ratio": 0.4,
+    "short_standalone_tokens": 12,
+    # Listening window (Class A, Epic 3)
+    "listening_window_max_s": 45,
+    "listening_window_silence_s": 4,
+    "listening_window_min_content_s": 8,
+    # Cooldowns (Epic 2)
+    "cooldown_class_s": 20,
+    "cooldown_global_s": 8,
+    # Distillation + confidence gate (Epic 3/4)
+    "confidence_floor": 0.55,
+    "distill_timeout_s": 2.0,
+    "distill_max_context_tokens": 1500,
+    # Rolling buffer + session (Epic 1)
+    "buffer_window_s": 120,
+    "session_idle_timeout_s": 300,
+}
 
 
 # --- State ---
@@ -62,11 +97,127 @@ class State:
     people_index = None  # People FAISS index
     people_metadata = None  # People profile metadata
     people_vector_map = None  # People vector → profile mapping
+    linkedin_by_pid = {}  # {person_id: linkedin_url} — additive lookup, no rebuild needed
     zilliz_client = None  # Zilliz/Milvus client
     device = "cpu"
 
+    # --- Trigger pipeline state (Epic 1) ---
+    # Rolling buffer of recent segments: list of dicts with keys
+    # {ts: float, text: str, is_user: bool, speaker: str}. Sorted by arrival
+    # order; eviction on every append based on settings.buffer_window_s.
+    rolling_buffer: list = []
+    # Wall-clock time of the most recent /segment arrival. Used to detect
+    # session boundaries (300s idle → new session).
+    last_segment_at: float = 0.0
+    # Minted on the first segment of a session (or after a >300s idle gap).
+    # Format: "YYYYMMDDTHHMMSS-NNNN" where NNNN is ms mod 10000. Stamped on
+    # every log record for this session.
+    session_id: str = ""
+    # Parsed triggers.yaml config: {class_a: [...], class_b: [...], settings: {...}}.
+    # Hot-reloaded by the mtime poller in lifespan.
+    triggers: dict = {}
+    # mtime of triggers.yaml at last load; poller compares against current
+    # mtime and reloads on change.
+    trigger_config_mtime: float = 0.0
+
 
 state = State()
+
+
+# --- Trigger pipeline helpers (Epic 1) ---
+
+def _mint_session_id() -> str:
+    """Wall-clock session id, unique enough for logs without a uuid import.
+    Format: YYYYMMDDTHHMMSS-NNNN where NNNN is ms mod 10000."""
+    now = time.time()
+    return time.strftime("%Y%m%dT%H%M%S", time.localtime(now)) + f"-{int(now * 1000) % 10000:04d}"
+
+
+def _trigger_settings() -> dict:
+    """Return the merged settings block. Always returns a dict with every
+    key in DEFAULT_TRIGGER_SETTINGS populated — callers can assume lookups
+    succeed."""
+    merged = dict(DEFAULT_TRIGGER_SETTINGS)
+    loaded = state.triggers.get("settings") if state.triggers else None
+    if isinstance(loaded, dict):
+        merged.update(loaded)
+    return merged
+
+
+def _evict_old_segments(now: float) -> None:
+    """Drop segments older than settings.buffer_window_s. O(n) scan — fine
+    for a ~120s window at typical Omi segment cadence (a few per second)."""
+    window_s = float(_trigger_settings()["buffer_window_s"])
+    cutoff = now - window_s
+    state.rolling_buffer = [s for s in state.rolling_buffer if s["ts"] >= cutoff]
+
+
+def _maybe_reset_session(now: float) -> bool:
+    """If more than settings.session_idle_timeout_s has elapsed since the
+    last segment, mint a new session_id and clear per-session state
+    (rolling_buffer — Epic 2/3 will also clear cooldowns + listening window
+    here). Returns True if a new session was started."""
+    idle_timeout = float(_trigger_settings()["session_idle_timeout_s"])
+    is_first_segment = state.last_segment_at == 0
+    is_idle_gap = (not is_first_segment) and (now - state.last_segment_at) > idle_timeout
+    if is_first_segment or is_idle_gap:
+        old = state.session_id
+        state.session_id = _mint_session_id()
+        state.rolling_buffer = []
+        if is_idle_gap:
+            log.info(
+                "Session idle >%.0fs, new session minted: %s (was %s)",
+                idle_timeout,
+                state.session_id,
+                old,
+            )
+        else:
+            log.info("First session minted: %s", state.session_id)
+        return True
+    return False
+
+
+def _get_trigger_config_mtime() -> float:
+    """Return the mtime of triggers.yaml, or 0.0 if the file is missing."""
+    try:
+        return os.path.getmtime(TRIGGER_CONFIG_PATH)
+    except OSError:
+        return 0.0
+
+
+def _load_trigger_config() -> dict | None:
+    """Load triggers.yaml and return the parsed structure. Returns None on
+    parse/IO error (caller should keep the previous config). Missing file
+    returns an empty-phrase-lists config with default settings — that's a
+    valid 'no triggers configured yet' state, not an error."""
+    try:
+        import yaml  # noqa: PLC0415 (intentional lazy import — only used here)
+    except ImportError:
+        log.warning("pyyaml not installed — trigger config disabled")
+        return {"class_a": [], "class_b": [], "settings": dict(DEFAULT_TRIGGER_SETTINGS)}
+
+    if not os.path.exists(TRIGGER_CONFIG_PATH):
+        return {"class_a": [], "class_b": [], "settings": dict(DEFAULT_TRIGGER_SETTINGS)}
+
+    try:
+        with open(TRIGGER_CONFIG_PATH) as f:
+            raw = yaml.safe_load(f) or {}
+    except Exception as e:
+        log.warning("Failed to parse %s: %s", TRIGGER_CONFIG_PATH, e)
+        return None
+
+    if not isinstance(raw, dict):
+        log.warning("Trigger config at %s is not a mapping — ignoring", TRIGGER_CONFIG_PATH)
+        return None
+
+    config = {"class_a": [], "class_b": [], "settings": dict(DEFAULT_TRIGGER_SETTINGS)}
+    if isinstance(raw.get("class_a"), list):
+        config["class_a"] = [p for p in raw["class_a"] if isinstance(p, dict) and p.get("phrase")]
+    if isinstance(raw.get("class_b"), list):
+        config["class_b"] = [p for p in raw["class_b"] if isinstance(p, dict) and p.get("phrase")]
+    if isinstance(raw.get("settings"), dict):
+        config["settings"].update(raw["settings"])
+    return config
 
 
 # --- Lifespan ---
@@ -116,6 +267,17 @@ async def lifespan(app: FastAPI):
         with open(PEOPLE_VECTOR_MAP_PATH) as f:
             state.people_vector_map = json.load(f)
 
+    # Load LinkedIn URL map (additive — pulled from Boardy PG, refreshed by
+    # `scripts/export_linkedin_map.py`. Format: {person_id_str: linkedin_url}.
+    # Lookup is by person_id from any FAISS or Zilliz hit; missing entries
+    # silently fall through with no URL appended.)
+    if os.path.exists(LINKEDIN_MAP_PATH):
+        with open(LINKEDIN_MAP_PATH) as f:
+            state.linkedin_by_pid = json.load(f)
+        log.info("LinkedIn URL map loaded: %d entries", len(state.linkedin_by_pid))
+    else:
+        log.info("No linkedin map at %s — URLs will not be appended", LINKEDIN_MAP_PATH)
+
     # Connect to Zilliz (with timeout — pymilvus MilvusClient() does a blocking gRPC init
     # that can hang indefinitely on DNS/TLS issues, so never let it block sidecar startup)
     if ZILLIZ_URI and ZILLIZ_TOKEN:
@@ -135,6 +297,61 @@ async def lifespan(app: FastAPI):
         log.info("No Zilliz credentials — Zilliz search disabled")
 
     Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
+
+    # --- Trigger pipeline init (Epic 1) ---
+    # Load triggers.yaml; missing file is fine (empty phrase lists, default
+    # settings), malformed file logs a warning and starts with defaults.
+    loaded_triggers = _load_trigger_config()
+    if loaded_triggers is None:
+        log.error(
+            "Trigger config at %s is malformed — starting with empty config",
+            TRIGGER_CONFIG_PATH,
+        )
+        state.triggers = {"class_a": [], "class_b": [], "settings": dict(DEFAULT_TRIGGER_SETTINGS)}
+    else:
+        state.triggers = loaded_triggers
+    state.trigger_config_mtime = _get_trigger_config_mtime()
+    log.info(
+        "Trigger config loaded: %d class_a, %d class_b, settings_keys=%d",
+        len(state.triggers["class_a"]),
+        len(state.triggers["class_b"]),
+        len(state.triggers["settings"]),
+    )
+
+    # Hot-reload poller for triggers.yaml. Runs as a background task; on
+    # mtime change, tries to load the new config and replaces state.triggers
+    # if the load succeeds. If the load fails (malformed YAML), the previous
+    # config is kept but mtime is updated anyway so we don't re-try every
+    # 30s on a persistently broken file (user will see the warning once).
+    async def _poll_trigger_config():
+        while True:
+            try:
+                await asyncio.sleep(TRIGGER_CONFIG_POLL_INTERVAL_S)
+                current_mtime = _get_trigger_config_mtime()
+                if current_mtime == 0.0 or current_mtime == state.trigger_config_mtime:
+                    continue
+                new_config = _load_trigger_config()
+                if new_config is None:
+                    log.warning(
+                        "Trigger config reload failed at mtime=%f — keeping previous config",
+                        current_mtime,
+                    )
+                    state.trigger_config_mtime = current_mtime
+                    continue
+                state.triggers = new_config
+                state.trigger_config_mtime = current_mtime
+                log.info(
+                    "Trigger config hot-reloaded (mtime=%f): %d class_a, %d class_b",
+                    current_mtime,
+                    len(new_config["class_a"]),
+                    len(new_config["class_b"]),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("Trigger config poller error: %s", e)
+
+    asyncio.create_task(_poll_trigger_config())
 
     # Warm Gemma so the first real query doesn't eat a ~6s cold-load and
     # blow the 5s classifier timeout. Without this, the first /match of a
@@ -171,6 +388,12 @@ async def _llm_call(prompt: str, timeout: float = 5.0) -> str:
                     "stream": False,
                     "think": False,
                     "options": {"temperature": 0},
+                    # Pin Gemma in VRAM forever. Default is 5min — after that
+                    # a cold reload takes ~6s, which blows both this function's
+                    # 5s timeout AND the plugin's 5s sidecar timeout, causing
+                    # fallback to type=document on the first query of any idle
+                    # gap. ~2GB VRAM burn is trivial on a 32GB 5090.
+                    "keep_alive": -1,
                 },
             )
             if resp.status_code == 200:
@@ -242,6 +465,11 @@ async def format_people_match(speech: str, people: list[dict]) -> str | None:
             parts.append(f"| {', '.join(offers)}")
         elif skills:
             parts.append(f"| {', '.join(skills)}")
+        # Deterministic LinkedIn URL append (not LLM-generated; safe).
+        # Looked up by person_id from the additive map loaded at startup.
+        url = state.linkedin_by_pid.get(str(p.get("person_id", "")))
+        if url:
+            parts.append(f"\n   {url}")
         profiles.append(f"{i}) {' '.join(parts)}")
     return "\n".join(profiles)
 
@@ -434,6 +662,18 @@ def format_oneliner(metadata_entry: dict, score: float) -> str:
 
 # --- Models ---
 
+class SegmentRequest(BaseModel):
+    """Single Omi transcript segment forwarded by the plugin. Mirrors the
+    fields Omi exposes per-segment in its webhook payload (speaker labels,
+    is_user flag). `timestamp` is the segment's start time in seconds as
+    reported by Omi; if not provided, the sidecar uses wall-clock now."""
+
+    text: str
+    is_user: bool
+    timestamp: float | None = None
+    speaker: str | None = None
+
+
 class MatchRequest(BaseModel):
     text: str
     top_k: int = 1
@@ -473,6 +713,99 @@ async def health():
         miniLM_loaded=state.miniLM is not None,
         zilliz_reachable=state.zilliz_client is not None,
     )
+
+
+# --- Trigger pipeline endpoints (Epic 1) ---
+
+@app.post("/segment")
+async def ingest_segment(request: Request):
+    """Accept a single Omi transcript segment from the plugin. Maintains a
+    rolling buffer (eviction per settings.buffer_window_s) and session
+    boundary (reset per settings.session_idle_timeout_s). Does not fire any
+    match — that's Epic 2+. Returns buffer state for observability.
+
+    Body is parsed manually (instead of via a typed parameter) so that
+    malformed payloads return 400 with a logged error, rather than FastAPI's
+    default 422. Per US-001 AC: log the error, respond 400, never crash."""
+    # Manual parse → 400 on failure, with log line
+    try:
+        raw = await request.json()
+    except json.JSONDecodeError as e:
+        log.warning("segment: malformed JSON from %s: %s", request.client, e)
+        raise HTTPException(status_code=400, detail="invalid JSON body") from e
+    if not isinstance(raw, dict):
+        log.warning(
+            "segment: expected object, got %s from %s",
+            type(raw).__name__,
+            request.client,
+        )
+        raise HTTPException(status_code=400, detail="segment body must be an object")
+    try:
+        req = SegmentRequest.model_validate(raw)
+    except ValidationError as e:
+        log.warning("segment: validation failed from %s: %s", request.client, e.errors())
+        raise HTTPException(status_code=400, detail="invalid segment payload") from e
+
+    now = time.time()
+    _maybe_reset_session(now)
+    _evict_old_segments(now)
+
+    # Store wall-clock arrival time as `ts`. This is the field used for
+    # buffer eviction (`now - ts >= buffer_window_s`), and it MUST be in the
+    # same time base as `time.time()`. Omi's `seg.start` (forwarded as
+    # `req.timestamp` by the plugin) is a **relative offset** within the
+    # Omi recording session, not a wall-clock epoch — using it here would
+    # collapse the buffer to 1 entry because `15.0 < time.time() - 120`
+    # evaluates True for any reasonable wall-clock. Omi's reported offset is
+    # preserved in `omi_start` for downstream replay ordering if ever needed.
+    state.rolling_buffer.append(
+        {
+            "session_id": state.session_id,
+            "ts": now,
+            "omi_start": req.timestamp,  # may be None; not used for eviction
+            "text": req.text,
+            "is_user": req.is_user,
+            "speaker": req.speaker or "",
+        }
+    )
+    state.last_segment_at = now
+
+    # Per-segment structured log line — ensures session_id appears in logs
+    # for observability (NN9 + US-001 AC "session_id included in log records").
+    log.info(
+        "segment session=%s is_user=%s buffer_size=%d text_len=%d",
+        state.session_id,
+        req.is_user,
+        len(state.rolling_buffer),
+        len(req.text),
+    )
+
+    return {
+        "status": "ok",
+        "session_id": state.session_id,
+        "buffer_size": len(state.rolling_buffer),
+    }
+
+
+@app.get("/debug/buffer")
+async def debug_buffer():
+    """Return the current rolling buffer + session state. Gated by
+    OMI_DEBUG_ENDPOINTS=true — 404s otherwise because the buffer contains
+    private conversation text and the sidecar is tailnet-reachable."""
+    if not DEBUG_ENDPOINTS:
+        raise HTTPException(404, "Not found")
+    return {
+        "session_id": state.session_id,
+        "last_segment_at": state.last_segment_at,
+        "buffer_size": len(state.rolling_buffer),
+        "buffer": state.rolling_buffer,
+        "trigger_config": {
+            "class_a_phrases": len(state.triggers.get("class_a", [])),
+            "class_b_phrases": len(state.triggers.get("class_b", [])),
+            "settings": state.triggers.get("settings", {}),
+            "mtime": state.trigger_config_mtime,
+        },
+    }
 
 
 @app.post("/match", response_model=MatchResponse)
