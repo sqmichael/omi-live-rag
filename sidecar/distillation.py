@@ -54,7 +54,7 @@ _REQUIRED_FIELDS: tuple[tuple[str, type | tuple[type, ...]], ...] = (
     ("domain_signals", list),
     ("confidence", (int, float)),
 )
-_VALID_NEED_SOURCES: frozenset[str] = frozenset({"U", "A", "B"})
+_VALID_NEED_SOURCES: frozenset[str] = frozenset({"U", "A", "B", "S"})
 
 
 def load_prompt_template(prompts_dir: str | None = None) -> str:
@@ -190,6 +190,11 @@ def parse_distill_response(raw: str) -> dict[str, Any] | None:
     if data["need_source"] not in _VALID_NEED_SOURCES:
         log.warning("distill: need_source %r not in %s", data["need_source"], _VALID_NEED_SOURCES)
         return None
+    # Gemma sometimes returns "S" (from the [S] speaker label in the context
+    # format) instead of "A" or "B". Map it to "A" (other speaker). DOGFOOD-1:
+    # this mismatch caused all 9 Class A distill failures.
+    if data["need_source"] == "S":
+        data["need_source"] = "A"
     confidence = float(data["confidence"])
     if not (0.0 <= confidence <= 1.0):
         log.warning("distill: confidence %r out of [0,1]", confidence)

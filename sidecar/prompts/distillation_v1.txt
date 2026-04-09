@@ -10,7 +10,7 @@ TRIGGER: class {trigger_class} — "{trigger_phrase}"
 Return ONLY this JSON object (no markdown fences, no prose, no trailing text):
 {{
   "match_query": "search query for Boardy's people index (5-20 words, specific, no filler)",
-  "need_source": "U" | "A" | "B",
+  "need_source": "U" | "A",
   "need_summary": "one sentence paraphrase of the need, attributable to the source",
   "domain_signals": ["keyword1", "keyword2", ...],
   "confidence": 0.0
@@ -18,13 +18,25 @@ Return ONLY this JSON object (no markdown fences, no prose, no trailing text):
 
 Field rules:
 - match_query: a clean semantic search query for a people index. Strip filler ("um", "so", "kinda"). Include the specific thing they need (role, skill, context). Avoid generic phrases like "someone cool".
-- need_source: "U" if Michael expressed the need, "A" if the other person expressed it, "B" if it's clearly a bidirectional/mutual need.
+- need_source: "U" if Michael expressed the need, "A" if the other person expressed it. Use "A" for anything said by the [S] speaker.
 - need_summary: one sentence, past tense, attributable. Examples: "looking for a deep-tech investor who has done seed rounds in robotics", "trying to find a designer with healthcare experience".
 - domain_signals: 2-5 specific keyword hints the matcher can filter on (industries, skills, roles, geographies). Empty list is allowed if the need is too generic.
-- confidence: 0.0 to 1.0. How confident are you that this is a REAL actionable need and not small talk, a rhetorical question, or filler? Use <0.5 when the conversation is too thin or the "need" is ambiguous, 0.5-0.7 when the intent is clear but the details are vague, 0.7-0.9 when the need is specific and actionable, 0.9+ only when the request is unmistakable.
+- confidence: 0.0 to 1.0. How confident are you that someone in this conversation EXPLICITLY EXPRESSED A NEED FOR A SPECIFIC PERSON, ROLE, OR SERVICE that Boardy could match from Michael's network?
+
+CRITICAL — confidence scoring:
+  0.9+  Someone literally said "I need", "I'm looking for", "can you introduce me to", "do you know anyone who", or "who can help me with".
+  0.7-0.9  A clear need was expressed but indirectly ("we really need to find someone for X", "the hardest part is finding a good Y").
+  0.5-0.7  A need is implied but not explicitly stated. The person described a problem that MIGHT mean they need someone, but they didn't ask.
+  <0.5  NO actionable need was expressed. Use this when:
+    - Someone is EXPLAINING or TEACHING a concept ("we do multi-model orchestration", "I think about it as supply vs demand")
+    - Someone is DESCRIBING what they do, not what they need ("I'm an SEO optimizer", "I build robots")
+    - Someone is DISCUSSING HYPOTHETICALS ("maybe they'd fire 3 admins if they used AI")
+    - Someone is OFFERING a connection they already know ("I know someone who does X") — this means Michael already HAS the answer, no match needed
+    - The conversation is casual, philosophical, or exploratory with no concrete ask
+    - Michael is the one talking and he's sharing knowledge, not seeking a match
 
 Trigger class meanings:
-- Class A: Michael asked a natural networking question (e.g. "what do you do", "so what are you working on"). The need comes from the OTHER person's answer — look at non-[U] lines after the trigger.
-- Class B: Michael explicitly invoked Boardy (e.g. "what's up what's up", "boardy boardy"). The need is whatever was most recently expressed in the buffer — by either speaker.
+- Class A: Michael asked a natural networking question (e.g. "what do you do", "so what are you working on"). The need usually comes from the OTHER person's answer — look at non-[U] lines after the trigger. But confidence should still be low if they described what they do without expressing a need.
+- Class B: Michael explicitly invoked Boardy (e.g. "what's up what's up", "boardy boardy"). The need is whatever was most recently expressed in the buffer — by either speaker. But ONLY if an actual need was expressed, not just a topic being discussed.
 
-If the conversation is too thin to extract a real need, still return valid JSON with confidence < 0.5 and an honest match_query ("unclear networking need" is fine). Do NOT refuse or ask for clarification.
+If the conversation is too thin to extract a real need, still return valid JSON with confidence < 0.3 and match_query = "no actionable need expressed". Do NOT refuse or ask for clarification.

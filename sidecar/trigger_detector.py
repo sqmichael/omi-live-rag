@@ -207,6 +207,7 @@ def detect(
     cooldown_global_s = float(settings.get("cooldown_global_s", 8))
     ratio = float(settings.get("substantial_portion_ratio", 0.4))
     short_tokens = int(settings.get("short_standalone_tokens", 12))
+    min_matched_chars = int(settings.get("min_matched_chars", 10))
 
     segment_text = segment.get("text") or ""
     if not segment_text.strip():
@@ -247,6 +248,16 @@ def detect(
 
         matched_text = segment_normalized[match_start:match_end]
         score = float(alignment.score)
+
+        # Gate 0: minimum matched length. partial_ratio gives 100% for
+        # "so" matching "so what are you working on" because it finds
+        # perfect 2-char substrings. Require the matched span to be at
+        # least min_matched_chars characters long. Default 10 eliminates
+        # all DOGFOOD-1 false triggers ("so"=2, "you"=3, "right"=5,
+        # "or what"=7, "but you"=7, "i i"=3) while preserving real
+        # triggers ("boardy boardy"=13, "i know someone"=14).
+        if len(matched_text) < min_matched_chars:
+            return None
 
         # Gate 1: reported-speech blocklist
         if not _passes_reported_speech_filter(segment_normalized, match_start):
