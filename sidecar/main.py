@@ -25,6 +25,9 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
+from trigger_detector import detect as detect_triggers
+from trigger_detector import reset_cooldowns as reset_trigger_cooldowns
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
@@ -119,6 +122,12 @@ class State:
     # mtime of triggers.yaml at last load; poller compares against current
     # mtime and reloads on change.
     trigger_config_mtime: float = 0.0
+    # --- Trigger detection cooldown state (Epic 2) ---
+    # Passed by reference into trigger_detector.detect(), which mutates it
+    # in place on real fires. Cleared on session reset by reset_trigger_cooldowns.
+    #   last_fire_at_global: wall-clock epoch of most recent fire (any class)
+    #   last_fire_at_by_class: {"A": float, "B": float}
+    cooldown_state: dict = {"last_fire_at_global": 0.0, "last_fire_at_by_class": {}}
 
 
 state = State()
@@ -154,9 +163,9 @@ def _evict_old_segments(now: float) -> None:
 
 def _maybe_reset_session(now: float) -> bool:
     """If more than settings.session_idle_timeout_s has elapsed since the
-    last segment, mint a new session_id and clear per-session state
-    (rolling_buffer — Epic 2/3 will also clear cooldowns + listening window
-    here). Returns True if a new session was started."""
+    last segment, mint a new session_id and clear per-session state:
+    rolling_buffer, trigger cooldowns, and (once Epic 3 adds it) any
+    active listening window. Returns True if a new session was started."""
     idle_timeout = float(_trigger_settings()["session_idle_timeout_s"])
     is_first_segment = state.last_segment_at == 0
     is_idle_gap = (not is_first_segment) and (now - state.last_segment_at) > idle_timeout
@@ -164,9 +173,10 @@ def _maybe_reset_session(now: float) -> bool:
         old = state.session_id
         state.session_id = _mint_session_id()
         state.rolling_buffer = []
+        reset_trigger_cooldowns(state.cooldown_state)
         if is_idle_gap:
             log.info(
-                "Session idle >%.0fs, new session minted: %s (was %s)",
+                "Session idle >%.0fs, new session minted: %s (was %s) — buffer + cooldowns cleared",
                 idle_timeout,
                 state.session_id,
                 old,
@@ -780,11 +790,103 @@ async def ingest_segment(request: Request):
         len(req.text),
     )
 
+    # --- Trigger detection (Epic 2 / US-004, US-005, US-006) ---
+    # Run the detector on the just-arrived segment. Fires and cooldown
+    # suppressions are logged to latency.jsonl with origin=trigger so
+    # DOGFOOD review can filter trigger events from legacy /match entries.
+    # Detection does NOT act on fires yet — listening windows (Epic 3),
+    # distillation (Epic 3), match call (Epic 4), and Telegram delivery
+    # (Epic 4) will hang off of the fire events emitted here.
+    segment_for_detect = {
+        "text": req.text,
+        "is_user": req.is_user,
+        "speaker": req.speaker or "",
+        "ts": now,
+    }
+    detect_events = detect_triggers(
+        segment_for_detect, state.triggers, now, state.cooldown_state
+    )
+    trigger_fires: list[dict] = []
+    # Map detector `kind` → latency.jsonl `event` name. US-004/US-005 ACs
+    # require `trigger_fire` / `cooldown_suppressed`; Epic 2 drift check 2B
+    # added `blocklist_suppressed` and `substantial_portion_suppressed` so
+    # DOGFOOD annotation can distinguish detector-saw-but-filtered from
+    # detector-never-matched (NN9 observability).
+    _KIND_TO_EVENT = {
+        "fire": "trigger_fire",
+        "cooldown_suppressed": "cooldown_suppressed",
+        "blocklist_suppressed": "blocklist_suppressed",
+        "substantial_portion_suppressed": "substantial_portion_suppressed",
+    }
+    for ev in detect_events:
+        kind = ev.get("kind")
+        if kind == "fire":
+            trigger_fires.append(ev)
+            log.info(
+                "trigger FIRE session=%s class=%s phrase=%r score=%.1f",
+                state.session_id,
+                ev.get("class"),
+                ev.get("phrase"),
+                ev.get("fuzzy_score", 0.0),
+            )
+        elif kind == "cooldown_suppressed":
+            log.info(
+                "trigger SUPPRESSED session=%s class=%s phrase=%r reason=%s remaining=%.1fs",
+                state.session_id,
+                ev.get("class"),
+                ev.get("phrase"),
+                ev.get("suppressed_reason"),
+                ev.get("cooldown_remaining_s", 0.0),
+            )
+        elif kind in ("blocklist_suppressed", "substantial_portion_suppressed"):
+            log.info(
+                "trigger FILTERED session=%s kind=%s class=%s phrase=%r reason=%s",
+                state.session_id,
+                kind,
+                ev.get("class"),
+                ev.get("phrase"),
+                ev.get("suppressed_reason"),
+            )
+        # Log record shape matches US-004/US-005 acceptance criteria:
+        # fires use `event: "trigger_fire"`, suppressions use
+        # `event: "cooldown_suppressed"`, and both use top-level `class` and
+        # `phrase` fields (not `trigger_class`/`trigger_phrase`).
+        event_name = _KIND_TO_EVENT.get(kind, kind or "trigger_unknown")
+        log_latency(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "origin": "trigger",
+                "event": event_name,
+                "session_id": state.session_id,
+                "class": ev.get("class"),
+                "phrase": ev.get("phrase"),
+                "matched_text": ev.get("matched_text"),
+                "fuzzy_score": round(float(ev.get("fuzzy_score", 0.0)), 1),
+                "suppressed_reason": ev.get("suppressed_reason"),
+                "cooldown_remaining_s": ev.get("cooldown_remaining_s"),
+                "bypass_cooldown": ev.get("bypass_cooldown"),
+                "is_user": req.is_user,
+            }
+        )
+
     return {
         "status": "ok",
         "session_id": state.session_id,
         "buffer_size": len(state.rolling_buffer),
+        "trigger_fires": len(trigger_fires),
     }
+
+
+@app.post("/debug/reset-cooldowns")
+async def debug_reset_cooldowns():
+    """Clear trigger-detection cooldown state. Gated by OMI_DEBUG_ENDPOINTS.
+    Used by the Epic 2 smoke test to isolate test cases from one another
+    without waiting out the full 20s class cooldown between assertions."""
+    if not DEBUG_ENDPOINTS:
+        raise HTTPException(404, "Not found")
+    reset_trigger_cooldowns(state.cooldown_state)
+    log.info("debug: cooldowns reset via /debug/reset-cooldowns")
+    return {"status": "ok", "cooldown_state": dict(state.cooldown_state)}
 
 
 @app.get("/debug/buffer")
@@ -805,6 +907,7 @@ async def debug_buffer():
             "settings": state.triggers.get("settings", {}),
             "mtime": state.trigger_config_mtime,
         },
+        "cooldown_state": dict(state.cooldown_state),
     }
 
 
