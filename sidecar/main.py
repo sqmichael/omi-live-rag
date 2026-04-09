@@ -63,6 +63,16 @@ TRIGGER_CONFIG_PATH = os.environ.get(
 TRIGGER_CONFIG_POLL_INTERVAL_S = float(os.environ.get("OMI_TRIGGER_CONFIG_POLL_S", "30"))
 DEBUG_ENDPOINTS = os.environ.get("OMI_DEBUG_ENDPOINTS", "false").lower() == "true"
 
+# --- Telegram config (Epic 4 / US-011) ---
+# Moved from plugin env per US-003 (plugin is a dumb pipe; sidecar owns
+# the full trigger-to-delivery pipeline). Both must be set on the sidecar
+# host for Telegram delivery to work. If either is empty, the distill
+# pipeline still runs but the final send emits a `telegram_fail` record
+# with reason=missing_credentials.
+TELEGRAM_BOT_TOKEN = os.environ.get("OMI_TELEGRAM_BOT_TOKEN", os.environ.get("TELEGRAM_BOT_TOKEN", ""))
+TELEGRAM_CHAT_ID = os.environ.get("OMI_TELEGRAM_CHAT_ID", os.environ.get("TELEGRAM_CHAT_ID", ""))
+TELEGRAM_TIMEOUT_S = float(os.environ.get("OMI_TELEGRAM_TIMEOUT_S", "5.0"))
+
 # Fallback defaults merged into whatever triggers.yaml provides. Anything in
 # triggers.yaml's `settings` block overrides these. Keep in sync with the
 # same block in config/triggers.yaml (that file is the source of truth for
@@ -143,6 +153,27 @@ class State:
     active_window: dict | None = None
     # Loaded once at lifespan startup. Source: sidecar/prompts/distillation_v1.txt.
     distill_prompt_template: str = ""
+    # --- Epic 4 checkpoint 4B drift fixes ---
+    # True once _warm_gemma has completed both the basic ping and the
+    # distillation-shaped JSON-mode call. Trigger fires that land before
+    # this flag flips emit a `cold_start_not_ready` suppression record
+    # instead of hitting a cold Gemma → 2.0s timeout → silent drop.
+    warmup_complete: bool = False
+    # Bounded recent-sends cache for duplicate-burst suppression. Each
+    # entry: (need_summary_hash, ts). Pruned on every check. Guards
+    # against boardy-boardy double-fires producing duplicate Telegrams.
+    recent_telegram_sends: list = []
+    # Async lock held around the entire [check dedupe → reserve hash →
+    # send Telegram → record send] critical section. Without this,
+    # two concurrent _run_match_and_send coroutines can both pass the
+    # check, await sendMessage, and produce duplicate Telegrams in
+    # (possibly inverted) arrival order. The lock serializes actual
+    # Telegram POST calls across all concurrent trigger fires in the
+    # session. Under burst fires this queues sends at ~200ms each,
+    # acceptable vs the ordering/dedupe benefit. Epic 4 drift 3 round 2.
+    # Lazy-initialized on first acquire because asyncio.Lock() needs a
+    # running event loop.
+    telegram_send_lock = None  # type: ignore[assignment]
 
 
 state = State()
@@ -354,6 +385,76 @@ def _window_meta_from_snapshot(snapshot: dict) -> dict:
     }
 
 
+def _mint_trigger_attempt_id() -> str:
+    """Unique id for a single trigger fire's end-to-end pipeline. Used
+    to join records across distill → match → send → log. Epic 4 drift 4.
+    Format: `attempt-<session-short>-<ms>-<counter>` — session-local so
+    the id is meaningful in DOGFOOD annotation without a global uuid."""
+    now_ms = int(time.time() * 1000)
+    sess_short = state.session_id[-8:] if state.session_id else "noses"
+    _mint_trigger_attempt_id._counter = getattr(_mint_trigger_attempt_id, "_counter", 0) + 1  # type: ignore[attr-defined]
+    return f"attempt-{sess_short}-{now_ms}-{_mint_trigger_attempt_id._counter:03d}"  # type: ignore[attr-defined]
+
+
+# Dedupe window (seconds): Telegram sends within this horizon with the
+# same need_summary hash are suppressed. Guards against boardy-boardy
+# double-fires producing back-to-back identical messages. Epic 4 drift 3.
+_TELEGRAM_DEDUPE_WINDOW_S = 10.0
+_TELEGRAM_DEDUPE_MAX_ENTRIES = 20
+
+
+def _is_duplicate_recent_send(need_summary: str, match_body: str, now: float) -> bool:
+    """Return True if an equivalent Telegram was sent within the dedupe
+    window. Prunes expired entries on every call so the list stays small."""
+    import hashlib  # noqa: PLC0415
+    h = hashlib.md5(
+        f"{need_summary}|{match_body[:200]}".encode("utf-8"),
+        usedforsecurity=False,
+    ).hexdigest()
+    cutoff = now - _TELEGRAM_DEDUPE_WINDOW_S
+    # Prune expired
+    state.recent_telegram_sends = [
+        e for e in state.recent_telegram_sends if e[1] >= cutoff
+    ]
+    for prev_h, prev_ts in state.recent_telegram_sends:
+        if prev_h == h:
+            return True
+    return False
+
+
+def _telegram_dedupe_hash(need_summary: str, match_body: str) -> str:
+    """Stable hash key for the dedupe cache."""
+    import hashlib  # noqa: PLC0415
+    return hashlib.md5(
+        f"{need_summary}|{match_body[:200]}".encode("utf-8"),
+        usedforsecurity=False,
+    ).hexdigest()
+
+
+def _record_telegram_send(need_summary: str, match_body: str, now: float) -> None:
+    """Reserve a Telegram hash in the dedupe cache. Called BEFORE the
+    actual sendMessage POST, inside the send-lock, so concurrent fires
+    see the reservation and dedupe instead of both sending."""
+    h = _telegram_dedupe_hash(need_summary, match_body)
+    state.recent_telegram_sends.append((h, now))
+    # Hard cap so the list can't grow without bound even if dedupe
+    # window is set very large.
+    if len(state.recent_telegram_sends) > _TELEGRAM_DEDUPE_MAX_ENTRIES:
+        state.recent_telegram_sends = state.recent_telegram_sends[-_TELEGRAM_DEDUPE_MAX_ENTRIES:]
+
+
+def _rollback_telegram_reservation(need_summary: str, match_body: str) -> None:
+    """Remove a previously reserved hash from the dedupe cache. Called
+    when the actual sendMessage POST failed, so a subsequent fire with
+    the same content can retry within the dedupe window. Without this,
+    a send that hit an HTTP 500 would still suppress the user's
+    follow-up attempt as `duplicate_recent`. Epic 4 drift 3 round 2."""
+    h = _telegram_dedupe_hash(need_summary, match_body)
+    state.recent_telegram_sends = [
+        e for e in state.recent_telegram_sends if e[0] != h
+    ]
+
+
 def _close_listening_window_and_distill(now: float, reason: str) -> dict | None:
     """Close the active listening window (if any) and schedule a
     distillation task on its content. Returns the snapshotted window dict
@@ -419,23 +520,27 @@ async def _run_distill_task(
     session_id: str,
     fired_at: float,
     window_meta: dict | None = None,
+    trigger_attempt_id: str | None = None,
 ) -> None:
-    """Run a distillation + log the result to latency.jsonl. Epic 3 scope:
-    we log the distilled fields but do NOT yet call the match pipeline
-    (that's Epic 4/US-010) or send Telegram (Epic 4/US-011).
+    """Run the full trigger pipeline: distill → confidence gate → match
+    → attributed Telegram. Logs every outcome to latency.jsonl.
 
-    `window_meta` carries listening-window lifecycle info for DOGFOOD
-    annotation: `{close_reason, closed_at, duration_s, accumulated_count}`.
-    None for Class B (no window; direct snapshot). Epic 3 drift 5 added
-    this field so `latency.jsonl` carries enough lifecycle context to
-    distinguish hard-cap-on-silent-window from preempt-by-new-trigger
-    from natural silence close.
+    Epic 3: `window_meta` carries listening-window lifecycle info for
+    DOGFOOD annotation. None for Class B; a 4-field dict for Class A.
+
+    Epic 4 drift 4: `trigger_attempt_id` pins every record across
+    distill → match → send → suppress → crash so DOGFOOD annotation can
+    reconstruct one trigger's path under concurrent fires. If None,
+    minted here so the caller can opt out. Every log record in the
+    downstream chain includes this field.
 
     Wrapped in a top-level try/except so a crash inside the task itself
     (not caught by distill()'s own try/except, e.g. a `log_latency` IO
     error) still produces a structured fallback `distill_failed` record
     with `reason: "task_crash"`. Epic 3 drift 4.
     """
+    if trigger_attempt_id is None:
+        trigger_attempt_id = _mint_trigger_attempt_id()
     try:
         await _run_distill_task_body(
             pre_trigger_buffer,
@@ -445,30 +550,27 @@ async def _run_distill_task(
             session_id,
             fired_at,
             window_meta,
+            trigger_attempt_id,
         )
     except Exception as e:
         err_name = type(e).__name__
         log.exception(
-            "distill task crashed: session=%s class=%s phrase=%r",
+            "distill task crashed: session=%s attempt=%s class=%s phrase=%r",
             session_id,
+            trigger_attempt_id,
             trigger_class,
             trigger_phrase,
         )
         # Epic 3 drift 4 fix: bypass log_latency for the task-crash
-        # fallback record, writing directly to LOG_PATH with a raw file
-        # handle. log_latency() silently swallows its own IO exceptions
-        # (try/except in its body), so routing the fallback through it
-        # would lose the record on disk-full / permission errors — the
-        # exact conditions that might have crashed the task in the first
-        # place. A direct write gives us one more chance; if THAT fails,
-        # log.exception() has already written the trace to stderr/systemd.
-        # Epic 3 drift 5 fix: include window_meta fields in the fallback
-        # record so DOGFOOD annotation can see close_reason / duration_s
-        # / accumulated_count even when the task crashed.
+        # fallback record. log_latency() silently swallows its own IO
+        # exceptions, so routing the fallback through it would lose the
+        # record on disk-full / permission errors. Epic 3 drift 5: include
+        # window_meta fields. Epic 4 drift 4: include trigger_attempt_id.
         fallback_record: dict = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "origin": "trigger",
             "session_id": session_id,
+            "trigger_attempt_id": trigger_attempt_id,
             "event": "distill_failed",
             "reason": "task_crash",
             "reason_detail": f"{err_name}: {e}",
@@ -499,6 +601,7 @@ async def _run_distill_task_body(
     session_id: str,
     fired_at: float,
     window_meta: dict | None,
+    trigger_attempt_id: str,
 ) -> None:
     """Inner body of _run_distill_task. Split out so the outer wrapper can
     catch any exception and emit a fallback failure record without the
@@ -507,6 +610,33 @@ async def _run_distill_task_body(
     settings = _trigger_settings()
     timeout_s = float(settings["distill_timeout_s"])
     max_ctx_tokens = int(settings["distill_max_context_tokens"])
+
+    # Epic 4 drift 5: gate distill on warmup completion. A trigger that
+    # fires before Gemma warmup completes would hit a cold model and
+    # either time out or add 5-6s of cold-load latency to the first real
+    # distill. Emit a structured cold_start_not_ready suppression so
+    # DOGFOOD can distinguish startup misses from content-gate misses.
+    if not state.warmup_complete:
+        log_latency(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "origin": "trigger",
+                "session_id": session_id,
+                "trigger_attempt_id": trigger_attempt_id,
+                "event": "suppressed",
+                "suppressed_reason": "cold_start_not_ready",
+                "class": trigger_class,
+                "phrase": trigger_phrase,
+                "fired_at": fired_at,
+            }
+        )
+        log.info(
+            "distill SKIPPED (cold_start_not_ready): session=%s attempt=%s phrase=%r",
+            session_id,
+            trigger_attempt_id,
+            trigger_phrase,
+        )
+        return
 
     # Epic 3 drift 3: an empty Class A listening window (other person
     # never answered during the 45s hard cap) must NOT distill. We would
@@ -522,6 +652,7 @@ async def _run_distill_task_body(
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "origin": "trigger",
                     "session_id": session_id,
+                    "trigger_attempt_id": trigger_attempt_id,
                     "event": "window_empty_no_distill",
                     "class": trigger_class,
                     "phrase": trigger_phrase,
@@ -533,13 +664,23 @@ async def _run_distill_task_body(
                 }
             )
             log.info(
-                "distill SKIPPED (empty window): session=%s phrase=%r close_reason=%s duration=%.1fs",
+                "distill SKIPPED (empty window): session=%s attempt=%s phrase=%r close_reason=%s duration=%.1fs",
                 session_id,
+                trigger_attempt_id,
                 trigger_phrase,
                 window_meta.get("close_reason"),
                 float(window_meta.get("duration_s") or 0.0),
             )
             return
+
+    # Epic 4 drift 2: mark the wall-clock start of the "execution" phase
+    # (distill → match → telegram), as distinct from the trigger fire
+    # time. For Class A, `fired_at` is when Michael asked the question;
+    # the execution phase starts after the listening window closes
+    # (effectively: right now). For Class B, `fired_at` ≈ now. The NN11
+    # p50 ≤2500ms budget is measured against execution_ms, not
+    # total_e2e_ms (which would unfairly include the Class A window).
+    execution_start_ts = time.time()
 
     outcome = await run_distill(
         _llm_call_json,
@@ -555,9 +696,11 @@ async def _run_distill_task_body(
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "origin": "trigger",
         "session_id": session_id,
+        "trigger_attempt_id": trigger_attempt_id,
         "class": trigger_class,
         "phrase": trigger_phrase,
         "fired_at": fired_at,
+        "execution_start_ts": execution_start_ts,
         "distill_latency_ms": outcome.get("distill_latency_ms"),
     }
     # Epic 3 drift 5: include listening window lifecycle metadata in the
@@ -595,6 +738,19 @@ async def _run_distill_task_body(
             float(result.get("confidence", 0.0)),
             (result.get("match_query") or "")[:80],
         )
+
+        # --- Epic 4 (US-010/011/012): confidence gate → match → attributed Telegram ---
+        await _run_match_and_send(
+            result=result,
+            distill_latency_ms=outcome["distill_latency_ms"],
+            trigger_class=trigger_class,
+            trigger_phrase=trigger_phrase,
+            session_id=session_id,
+            fired_at=fired_at,
+            base_record=base_record,
+            execution_start_ts=execution_start_ts,
+            trigger_attempt_id=trigger_attempt_id,
+        )
     else:
         error = outcome.get("error", "unknown")
         event_name = {
@@ -621,6 +777,323 @@ async def _run_distill_task_body(
             trigger_phrase,
             error,
             outcome.get("distill_latency_ms", 0),
+        )
+
+
+async def _run_match_and_send(
+    *,
+    result: dict,
+    distill_latency_ms: int,
+    trigger_class: str,
+    trigger_phrase: str,
+    session_id: str,
+    fired_at: float,
+    base_record: dict,
+    execution_start_ts: float,
+    trigger_attempt_id: str,
+) -> None:
+    """Epic 4 pipeline: confidence gate → people search → attributed
+    Telegram send. Called from `_run_distill_task_body` after a
+    successful distill. Silence-by-default applies at every gate:
+    low-confidence suppression, no-match suppression, duplicate
+    suppression, invalid attribution, and Telegram delivery failures
+    are all logged to latency.jsonl but never propagate an error back
+    to /segment or crash the task.
+
+    Epic 4 drift fixes applied:
+    - Drift 1: strict need_source validation (missing/unknown ->
+      suppressed "invalid_need_source"), not a confident fallthrough
+    - Drift 2: `execution_ms` separates the distill→telegram cost from
+      the Class A listening window duration already baked into
+      `total_e2e_ms`. NN11 p50 ≤2500ms is measured against execution_ms.
+    - Drift 3: dedupe cache suppresses identical Telegrams within a 10s
+      window so boardy-boardy double-fires don't spam the phone
+    - Drift 4: `trigger_attempt_id` stamped on every record
+    """
+    from telegram_client import send_message, format_attributed_message  # lazy
+
+    settings = _trigger_settings()
+    confidence_floor = float(settings.get("confidence_floor", 0.55))
+    confidence = float(result.get("confidence", 0.0))
+    match_query = (result.get("match_query") or "").strip()
+    need_summary = (result.get("need_summary") or "").strip()
+    need_source_raw = result.get("need_source")
+
+    # --- US-012: confidence gate ---
+    if confidence < confidence_floor:
+        log_latency(
+            {
+                **base_record,
+                "event": "suppressed",
+                "suppressed_reason": "low_confidence",
+                "distill_confidence": round(confidence, 3),
+                "confidence_floor": confidence_floor,
+                "need_summary": need_summary,
+                "match_query": match_query,
+            }
+        )
+        log.info(
+            "trigger SUPPRESSED (low_confidence): session=%s attempt=%s conf=%.2f floor=%.2f phrase=%r",
+            session_id,
+            trigger_attempt_id,
+            confidence,
+            confidence_floor,
+            trigger_phrase,
+        )
+        return
+
+    if not match_query:
+        log_latency(
+            {
+                **base_record,
+                "event": "suppressed",
+                "suppressed_reason": "empty_query",
+                "distill_confidence": round(confidence, 3),
+            }
+        )
+        return
+
+    # --- Epic 4 drift 1: strict need_source validation ---
+    # Distillation's schema validator already enforces need_source in
+    # {U,A,B}, but we gate again at the Epic 4 layer in case a future
+    # refactor of distillation relaxes its validation. A confident
+    # "They said: X" header with wrong attribution is worse than silence.
+    if need_source_raw not in ("U", "A", "B"):
+        log_latency(
+            {
+                **base_record,
+                "event": "suppressed",
+                "suppressed_reason": "invalid_need_source",
+                "distill_confidence": round(confidence, 3),
+                "need_source_raw": need_source_raw,
+                "need_summary": need_summary,
+                "match_query": match_query,
+            }
+        )
+        log.warning(
+            "trigger SUPPRESSED (invalid_need_source): session=%s attempt=%s got=%r phrase=%r",
+            session_id,
+            trigger_attempt_id,
+            need_source_raw,
+            trigger_phrase,
+        )
+        return
+    need_source = need_source_raw
+
+    # --- US-010: internal _handle_people_search call (no HTTP, no classify) ---
+    # Use need_summary as the `speech` param and match_query as the
+    # `search_text`. format_people_match doesn't reference `speech` in
+    # its body (US-010 AC #5 traces this).
+    # Pass trigger_attempt_id so the people-search log record is
+    # joinable with the trigger_match_sent record under concurrent fires.
+    try:
+        match_response = await _handle_people_search(
+            speech=need_summary,
+            search_text=match_query,
+            extract_ms=float(distill_latency_ms),
+            t_start=fired_at,   # AC says t_start=trigger_fire_time
+            top_k=3,
+            origin="trigger",
+            trigger_attempt_id=trigger_attempt_id,
+        )
+    except Exception as e:
+        log.exception(
+            "trigger match call failed: session=%s attempt=%s phrase=%r",
+            session_id,
+            trigger_attempt_id,
+            trigger_phrase,
+        )
+        log_latency(
+            {
+                **base_record,
+                "event": "match_failed",
+                "reason": type(e).__name__,
+                "reason_detail": str(e)[:200],
+                "need_summary": need_summary,
+                "match_query": match_query,
+                "distill_confidence": round(confidence, 3),
+            }
+        )
+        return
+
+    match_body = match_response.match
+    match_score = float(match_response.score or 0.0)
+
+    # --- US-012: match score gate (explicit belt-and-suspenders) ---
+    if not match_body or match_score < PEOPLE_THRESHOLD:
+        log_latency(
+            {
+                **base_record,
+                "event": "suppressed",
+                "suppressed_reason": "low_match_score",
+                "distill_confidence": round(confidence, 3),
+                "match_score": round(match_score, 3),
+                "people_threshold": PEOPLE_THRESHOLD,
+                "need_summary": need_summary,
+                "match_query": match_query,
+            }
+        )
+        log.info(
+            "trigger SUPPRESSED (low_match_score): session=%s attempt=%s score=%.2f threshold=%.2f phrase=%r",
+            session_id,
+            trigger_attempt_id,
+            match_score,
+            PEOPLE_THRESHOLD,
+            trigger_phrase,
+        )
+        return
+
+    # --- Epic 4 drift 3 (round 3): atomic check-reserve-send-rollback
+    # under a shared asyncio lock. The entire critical section
+    # [check dedupe → reserve hash → POST telegram → (on failure)
+    # rollback reservation] happens inside the lock so a concurrent
+    # coroutine waiting on the lock never observes a stale reservation
+    # from a failed send. Without the rollback inside the lock, the
+    # sequence would be: A reserves, awaits, fails; A releases lock;
+    # B acquires lock, sees A's (not-yet-rolled-back) reservation,
+    # suppresses; A rolls back (too late — B already suppressed).
+    # Lazy-initialize the lock on first acquire because asyncio.Lock()
+    # requires a running event loop.
+    import asyncio as _asyncio  # noqa: PLC0415
+    if state.telegram_send_lock is None:
+        state.telegram_send_lock = _asyncio.Lock()
+    send_outcome: dict = {}
+    duplicate_suppressed = False
+    async with state.telegram_send_lock:
+        now_pre_send = time.time()
+        # Dedupe check INSIDE the lock, against the current cache
+        if _is_duplicate_recent_send(need_summary, match_body, now_pre_send):
+            duplicate_suppressed = True
+        else:
+            # Reserve the hash BEFORE awaiting the POST. A coroutine
+            # waiting on the lock will see this hash when it runs its
+            # own dedupe check.
+            _record_telegram_send(need_summary, match_body, now_pre_send)
+
+            # --- US-011: attributed Telegram ---
+            # POST happens under the lock so concurrent fires deliver
+            # in well-defined arrival order rather than racing. The
+            # try/except around the send is exception-safe cover for
+            # the narrow case where send_message() raises (shouldn't
+            # happen — telegram_client wraps httpx in its own try —
+            # but rolling back on any exception keeps the cache clean
+            # for waiting same-content coroutines).
+            message_text = format_attributed_message(need_source, need_summary, match_body)
+            try:
+                send_outcome = await send_message(
+                    TELEGRAM_BOT_TOKEN,
+                    TELEGRAM_CHAT_ID,
+                    message_text,
+                    timeout_s=TELEGRAM_TIMEOUT_S,
+                )
+            except _asyncio.CancelledError:
+                _rollback_telegram_reservation(need_summary, match_body)
+                raise
+            except Exception as send_exc:
+                _rollback_telegram_reservation(need_summary, match_body)
+                send_outcome = {
+                    "ok": False,
+                    "error": "send_raised",
+                    "latency_ms": int((time.time() - now_pre_send) * 1000),
+                    "detail": f"{type(send_exc).__name__}: {send_exc}",
+                }
+            else:
+                # Normal-path rollback for a non-ok send_outcome. The
+                # rollback helper is a list filter so calling it twice
+                # is idempotent (already covered by the except clauses
+                # above if the except ran).
+                if not send_outcome.get("ok"):
+                    _rollback_telegram_reservation(need_summary, match_body)
+    # Lock released here.
+
+    if duplicate_suppressed:
+        log_latency(
+            {
+                **base_record,
+                "event": "suppressed",
+                "suppressed_reason": "duplicate_recent",
+                "distill_confidence": round(confidence, 3),
+                "match_score": round(match_score, 3),
+                "need_summary": need_summary,
+                "match_query": match_query,
+                "dedupe_window_s": _TELEGRAM_DEDUPE_WINDOW_S,
+            }
+        )
+        log.info(
+            "trigger SUPPRESSED (duplicate_recent): session=%s attempt=%s phrase=%r",
+            session_id,
+            trigger_attempt_id,
+            trigger_phrase,
+        )
+        return
+
+    t_done = time.time()
+    # Epic 4 drift 2: two distinct latency fields.
+    # `total_e2e_ms` is wall-clock from trigger fire to send done — for
+    # Class A, this includes the entire listening window (15-45s), so
+    # it is not a useful performance budget, only a conversation-length
+    # measurement. `execution_ms` excludes the listening window and is
+    # the NN11 p50 ≤2500ms measurement.
+    total_e2e_ms = int((t_done - fired_at) * 1000)
+    execution_ms = int((t_done - execution_start_ts) * 1000)
+
+    if send_outcome["ok"]:
+        # Note: _record_telegram_send was already called inside the
+        # lock above, BEFORE the await, to reserve the hash against
+        # concurrent fires. We do NOT re-record here.
+        log_latency(
+            {
+                **base_record,
+                "event": "trigger_match_sent",
+                "distill_confidence": round(confidence, 3),
+                "confidence_floor": confidence_floor,
+                "match_score": round(match_score, 3),
+                "people_threshold": PEOPLE_THRESHOLD,
+                "need_summary": need_summary,
+                "match_query": match_query,
+                "need_source": need_source,
+                "telegram_message_id": send_outcome.get("message_id"),
+                "telegram_latency_ms": send_outcome.get("latency_ms"),
+                "total_e2e_ms": total_e2e_ms,
+                "execution_ms": execution_ms,
+                "match_source": match_response.source,
+            }
+        )
+        log.info(
+            "trigger MATCH SENT: session=%s attempt=%s phrase=%r exec=%dms e2e=%dms conf=%.2f score=%.2f msg_id=%s",
+            session_id,
+            trigger_attempt_id,
+            trigger_phrase,
+            execution_ms,
+            total_e2e_ms,
+            confidence,
+            match_score,
+            send_outcome.get("message_id"),
+        )
+    else:
+        # Note: rollback already happened INSIDE the lock above, so a
+        # waiting same-content coroutine sees the cleared cache.
+        log_latency(
+            {
+                **base_record,
+                "event": "telegram_fail",
+                "reason": send_outcome.get("error"),
+                "reason_detail": send_outcome.get("detail"),
+                "distill_confidence": round(confidence, 3),
+                "match_score": round(match_score, 3),
+                "need_summary": need_summary,
+                "match_query": match_query,
+                "telegram_latency_ms": send_outcome.get("latency_ms"),
+                "total_e2e_ms": total_e2e_ms,
+                "execution_ms": execution_ms,
+            }
+        )
+        log.warning(
+            "trigger TELEGRAM FAILED: session=%s attempt=%s phrase=%r reason=%s",
+            session_id,
+            trigger_attempt_id,
+            trigger_phrase,
+            send_outcome.get("error"),
         )
 
 
@@ -787,6 +1260,7 @@ async def lifespan(app: FastAPI):
                         state.session_id,
                         snapshot["started_at"],
                         _window_meta_from_snapshot(snapshot),
+                        _mint_trigger_attempt_id(),
                     )
                 )
             except asyncio.CancelledError:
@@ -863,7 +1337,20 @@ async def lifespan(app: FastAPI):
                     )
             except Exception as e:
                 log.warning("Gemma warm-up failed: %s", e)
+            finally:
+                # Flip the readiness flag regardless of whether warmup
+                # succeeded. If it failed, the first real fire will hit
+                # a cold Gemma, which is suboptimal but not silent —
+                # the distill path still logs timeouts and errors. The
+                # cold_start_not_ready suppression specifically covers
+                # the window BEFORE warmup returned, not the "warmup
+                # failed" case. Epic 4 drift 5 fix.
+                state.warmup_complete = True
+                log.info("Gemma warmup phase complete — trigger pipeline ready")
         asyncio.create_task(_warm_gemma())
+    else:
+        # TOPIC_EXTRACTION disabled — no warmup to wait for, mark ready.
+        state.warmup_complete = True
 
     yield
     log.info("Shutting down sidecar")
@@ -1397,9 +1884,9 @@ async def ingest_segment(request: Request):
     # Class A fires here handle window open/replace, which may have also
     # enqueued a preempted-window distill via _close_listening_window_*.
     # Each entry: (pre_buf, lw_segs, trigger_class, trigger_phrase,
-    # fired_at, window_meta_or_None). window_meta is None for Class B
-    # (no listening window) and a dict for closed/preempted Class A
-    # windows so downstream telemetry can annotate lifecycle.
+    # fired_at, window_meta_or_None, trigger_attempt_id). Every fire gets
+    # a unique attempt_id at scheduling time so DOGFOOD annotation can
+    # join all downstream records under concurrent fires (Epic 4 drift 4).
     distill_tasks: list = []
     # Schedule distill for a window that closed in the pre-detection check.
     if closed_window_snapshot is not None:
@@ -1411,6 +1898,7 @@ async def ingest_segment(request: Request):
                 closed_window_snapshot["trigger_phrase"],
                 closed_window_snapshot["started_at"],
                 _window_meta_from_snapshot(closed_window_snapshot),
+                _mint_trigger_attempt_id(),
             )
         )
 
@@ -1419,10 +1907,8 @@ async def ingest_segment(request: Request):
         fire_class = fire.get("class")
         fire_phrase = fire.get("phrase") or ""
         if fire_class == "A":
-            # Opening a new window may close an existing one — if so, the
-            # _open_listening_window call will itself snapshot and we need
-            # to capture that snapshot too. Re-implement the preempt path
-            # here to keep the snapshot accessible.
+            # Opening a new window may close an existing one — if so,
+            # capture that snapshot and schedule its own distill.
             if state.active_window is not None:
                 preempted = _close_listening_window_and_distill(
                     now, reason="preempted_by_new_trigger"
@@ -1436,6 +1922,7 @@ async def ingest_segment(request: Request):
                             preempted["trigger_phrase"],
                             preempted["started_at"],
                             _window_meta_from_snapshot(preempted),
+                            _mint_trigger_attempt_id(),
                         )
                     )
             _open_listening_window(now, fire_phrase, "A")
@@ -1444,10 +1931,12 @@ async def ingest_segment(request: Request):
             # immediately. No listening window; the need is whatever was
             # most recently expressed per US-005.
             pre_trigger = _snapshot_pre_trigger_buffer(now)
-            distill_tasks.append((pre_trigger, None, "B", fire_phrase, now, None))
+            distill_tasks.append(
+                (pre_trigger, None, "B", fire_phrase, now, None, _mint_trigger_attempt_id())
+            )
 
     # Fire-and-forget the distill tasks so /segment can return immediately.
-    for pre_buf, lw_segs, tc, tp, fired_at, window_meta in distill_tasks:
+    for pre_buf, lw_segs, tc, tp, fired_at, window_meta, attempt_id in distill_tasks:
         asyncio.create_task(
             _run_distill_task(
                 pre_buf,
@@ -1457,6 +1946,7 @@ async def ingest_segment(request: Request):
                 state.session_id,
                 fired_at,
                 window_meta,
+                attempt_id,
             )
         )
 
@@ -1508,6 +1998,7 @@ async def debug_close_listening_window():
             state.session_id,
             snapshot["started_at"],
             _window_meta_from_snapshot(snapshot),
+            _mint_trigger_attempt_id(),
         )
     )
     return {
@@ -1589,9 +2080,27 @@ async def match(req: MatchRequest):
 
 
 async def _handle_people_search(
-    speech: str, search_text: str, extract_ms: float, t_start: float, top_k: int
+    speech: str,
+    search_text: str,
+    extract_ms: float,
+    t_start: float,
+    top_k: int,
+    origin: str = "legacy_match",
+    trigger_attempt_id: str | None = None,
 ) -> MatchResponse:
-    """Handle people-type queries: search FAISS + Zilliz, merge, format."""
+    """Handle people-type queries: search FAISS + Zilliz, merge, format.
+
+    `origin` disambiguates trigger-pipeline calls from legacy /match
+    HTTP calls in latency.jsonl, per US-010 AC + NN9. Defaults to
+    "legacy_match" so existing /match callers automatically get the
+    right tag.
+
+    `trigger_attempt_id` is Epic 4 drift 4: when called from the
+    trigger pipeline, every record stamps this id so DOGFOOD annotation
+    can join the people-search record with the downstream
+    trigger_match_sent / suppressed records under concurrent fires.
+    None for legacy callers.
+    """
     t_search = time.time()
 
     # Embed with BGE for FAISS people search
@@ -1613,8 +2122,9 @@ async def _handle_people_search(
 
     if not merged:
         total_ms = (time.time() - t_start) * 1000
-        log_latency({
+        record = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "origin": origin,
             "type": "people",
             "extract_ms": round(extract_ms, 1),
             "search_ms": round(search_ms, 1),
@@ -1624,7 +2134,10 @@ async def _handle_people_search(
             "search_query": search_text[:60],
             "faiss_results": len(faiss_results),
             "zilliz_results": len(zilliz_results),
-        })
+        }
+        if trigger_attempt_id is not None:
+            record["trigger_attempt_id"] = trigger_attempt_id
+        log_latency(record)
         return MatchResponse(match=None, match_type="people", latency_ms=round(total_ms, 1))
 
     # Format top 3
@@ -1635,8 +2148,9 @@ async def _handle_people_search(
     total_ms = (time.time() - t_start) * 1000
     best_score = merged[0].get("score", 0)
 
-    log_latency({
+    record = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "origin": origin,
         "type": "people",
         "extract_ms": round(extract_ms, 1),
         "search_ms": round(search_ms, 1),
@@ -1648,7 +2162,10 @@ async def _handle_people_search(
         "top_match": merged[0].get("name", "?"),
         "faiss_results": len(faiss_results),
         "zilliz_results": len(zilliz_results),
-    })
+    }
+    if trigger_attempt_id is not None:
+        record["trigger_attempt_id"] = trigger_attempt_id
+    log_latency(record)
 
     return MatchResponse(
         match=oneliner,
