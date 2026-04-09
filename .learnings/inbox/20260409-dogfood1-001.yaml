@@ -1,0 +1,16 @@
+id: OBS-20260409-DF1-001
+ts: "2026-04-09"
+category: error
+project: omi-live-rag
+summary: "rapidfuzz partial_ratio matches single-word fragments as perfect substrings of trigger phrases"
+observation: |
+  partial_ratio("so", "so what are you working on") returns 100 because "so" is a
+  perfect 2-char substring. This caused 8 of 16 DOGFOOD-1 fires to be false triggers
+  on filler words ("so", "you", "no", "right", "these", "or what", "but you").
+  The existing substantial-portion gate (rule B: ≤12 tokens = short standalone) actually
+  HELPED the false trigger because a 1-word segment satisfies the "short standalone" rule.
+  Fix: added min_matched_chars=10 gate before all other content gates.
+  Lesson: partial_ratio is great for fuzzy matching but dangerous for short inputs.
+  Always pair it with a minimum span length.
+tags: [rapidfuzz, fuzzy-matching, false-positive, trigger-detection]
+confidence: 0.95
