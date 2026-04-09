@@ -128,6 +128,21 @@ class State:
     #   last_fire_at_global: wall-clock epoch of most recent fire (any class)
     #   last_fire_at_by_class: {"A": float, "B": float}
     cooldown_state: dict = {"last_fire_at_global": 0.0, "last_fire_at_by_class": {}}
+    # --- Listening window state (Epic 3 / US-007) ---
+    # None when no Class A listening window is active. Shape when active:
+    #   {
+    #     "started_at": float,              # wall-clock of the trigger fire
+    #     "trigger_class": str,             # "A" (only Class A opens a window)
+    #     "trigger_phrase": str,            # matched trigger phrase verbatim
+    #     "pre_trigger_buffer": list[dict], # buffer snapshot at fire time (last 30s)
+    #     "first_nonuser_segment_at": float | None,
+    #     "last_nonuser_segment_at": float | None,
+    #     "accumulated": list[dict],        # non-user segments received during window
+    #   }
+    # At most one active window; a new Class A fire closes the existing one.
+    active_window: dict | None = None
+    # Loaded once at lifespan startup. Source: sidecar/prompts/distillation_v1.txt.
+    distill_prompt_template: str = ""
 
 
 state = State()
@@ -174,9 +189,13 @@ def _maybe_reset_session(now: float) -> bool:
         state.session_id = _mint_session_id()
         state.rolling_buffer = []
         reset_trigger_cooldowns(state.cooldown_state)
+        # Epic 3: clear any active listening window on session reset.
+        # A window that survived a 5-minute idle gap would distill stale
+        # content and attribute it to a new conversation.
+        state.active_window = None
         if is_idle_gap:
             log.info(
-                "Session idle >%.0fs, new session minted: %s (was %s) — buffer + cooldowns cleared",
+                "Session idle >%.0fs, new session minted: %s (was %s) — buffer + cooldowns + window cleared",
                 idle_timeout,
                 state.session_id,
                 old,
@@ -228,6 +247,381 @@ def _load_trigger_config() -> dict | None:
     if isinstance(raw.get("settings"), dict):
         config["settings"].update(raw["settings"])
     return config
+
+
+# --- Listening window + distillation helpers (Epic 3) ---
+
+# Pre-trigger context window for distillation: includes segments from the
+# last N seconds of the rolling buffer relative to the trigger fire time.
+# Backlog US-007: "context payload is last 30s of pre-trigger buffer +
+# all listening window content".
+PRE_TRIGGER_WINDOW_S = 30.0
+
+
+def _snapshot_pre_trigger_buffer(now: float) -> list[dict]:
+    """Return a copy of rolling_buffer entries with ts within the last
+    PRE_TRIGGER_WINDOW_S seconds. Used for both Class A (pre-trigger
+    context under the listening window) and Class B (immediate snapshot
+    when the direct-invocation trigger fires)."""
+    cutoff = now - PRE_TRIGGER_WINDOW_S
+    return [dict(seg) for seg in state.rolling_buffer if seg.get("ts", 0) >= cutoff]
+
+
+def _open_listening_window(
+    now: float, trigger_phrase: str, trigger_class: str
+) -> None:
+    """Open a new Class A listening window, closing any existing one
+    first. Called when a Class A trigger fires."""
+    if state.active_window is not None:
+        # US-007 AC: "Given an existing listening window is open, when a
+        # second Class A trigger fires, then the first window closes
+        # immediately and distillation runs on what it has"
+        log.info(
+            "listening_window: closing existing window (new Class A fire) session=%s",
+            state.session_id,
+        )
+        _close_listening_window_and_distill(now, reason="preempted_by_new_trigger")
+    state.active_window = {
+        "started_at": now,
+        "trigger_class": trigger_class,
+        "trigger_phrase": trigger_phrase,
+        "pre_trigger_buffer": _snapshot_pre_trigger_buffer(now),
+        "first_nonuser_segment_at": None,
+        "last_nonuser_segment_at": None,
+        "accumulated": [],
+    }
+    log.info(
+        "listening_window: opened session=%s phrase=%r pre_buffer=%d",
+        state.session_id,
+        trigger_phrase,
+        len(state.active_window["pre_trigger_buffer"]),
+    )
+
+
+def _listening_window_should_close(now: float) -> tuple[bool, str | None]:
+    """Check whether the active listening window should close now. Returns
+    (should_close, reason). Reasons: 'hard_cap', 'silence_after_content',
+    or None if not closing.
+
+    Content duration is measured as a char-count proxy (~15 chars/second
+    of conversational English) rather than wall-clock span between the
+    first and last non-user segment. The span measure was badly distorted
+    by Omi STT chunking: one uninterrupted 10-second answer delivered as
+    a single segment looks like 0s of span, while two 1-second segments
+    spread 9s apart look like 9s of span even though the actual speech
+    was ~2s. Char count is invariant to chunking. Epic 3 drift 2.
+    """
+    window = state.active_window
+    if window is None:
+        return (False, None)
+    settings = _trigger_settings()
+    max_s = float(settings["listening_window_max_s"])
+    silence_s = float(settings["listening_window_silence_s"])
+    min_content_s = float(settings["listening_window_min_content_s"])
+    # Hard cap
+    if (now - float(window["started_at"])) >= max_s:
+        return (True, "hard_cap")
+    # Early close: must have enough content AND enough silence
+    last = window.get("last_nonuser_segment_at")
+    if last is None:
+        return (False, None)
+    accumulated = window.get("accumulated") or []
+    total_chars = sum(len((s.get("text") or "")) for s in accumulated)
+    content_duration_proxy = total_chars / _CHARS_PER_SECOND_PROXY
+    silence_duration = now - float(last)
+    if content_duration_proxy >= min_content_s and silence_duration >= silence_s:
+        return (True, "silence_after_content")
+    return (False, None)
+
+
+# Conversational English averages ~15 chars per second of speech (Omi STT
+# output). Used to proxy "seconds of accumulated content" from a sum of
+# segment text lengths, avoiding the STT-chunking-dependent span measure.
+_CHARS_PER_SECOND_PROXY = 15.0
+
+
+def _window_meta_from_snapshot(snapshot: dict) -> dict:
+    """Extract the window lifecycle fields for inclusion in the distill
+    latency.jsonl record. Kept as a separate helper so all three
+    distill-scheduling callsites (watchdog, /segment fast path, Class A
+    preempt, /debug/close-listening-window) pass the same shape. Epic 3
+    drift 5."""
+    return {
+        "close_reason": snapshot.get("close_reason"),
+        "closed_at": snapshot.get("closed_at"),
+        "duration_s": snapshot.get("duration_s"),
+        "accumulated_count": snapshot.get("accumulated_count"),
+    }
+
+
+def _close_listening_window_and_distill(now: float, reason: str) -> dict | None:
+    """Close the active listening window (if any) and schedule a
+    distillation task on its content. Returns the snapshotted window dict
+    (including duration + reason) or None if no window was active.
+
+    The actual distill runs as a background task so /segment can return
+    immediately. The caller should capture the return value and, if
+    non-None, call `asyncio.create_task(_run_distill_task(...))` with it.
+    """
+    window = state.active_window
+    if window is None:
+        return None
+    window_snapshot = {
+        "started_at": window["started_at"],
+        "closed_at": now,
+        "duration_s": round(now - float(window["started_at"]), 2),
+        "close_reason": reason,
+        "trigger_class": window["trigger_class"],
+        "trigger_phrase": window["trigger_phrase"],
+        "pre_trigger_buffer": window["pre_trigger_buffer"],
+        "accumulated": list(window["accumulated"]),
+        "accumulated_count": len(window["accumulated"]),
+    }
+    state.active_window = None
+    log.info(
+        "listening_window: closed session=%s reason=%s duration=%.1fs acc=%d",
+        state.session_id,
+        reason,
+        window_snapshot["duration_s"],
+        window_snapshot["accumulated_count"],
+    )
+    return window_snapshot
+
+
+async def _llm_call_json(prompt: str, timeout: float) -> str:
+    """JSON-mode Ollama chat call for distillation. Separate from
+    `_llm_call` because distillation requires `format: "json"` (so Gemma
+    returns a clean JSON object) and a tighter timeout. Raises on network
+    error or timeout — callers are expected to catch and log."""
+    import httpx  # noqa: PLC0415
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(
+            f"{OLLAMA_URL}/api/chat",
+            json={
+                "model": OLLAMA_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "think": False,
+                "format": "json",  # Gemma's JSON mode — see US-008 AC
+                "options": {"temperature": 0},
+                "keep_alive": -1,
+            },
+        )
+        resp.raise_for_status()
+        return resp.json()["message"]["content"].strip()
+
+
+async def _run_distill_task(
+    pre_trigger_buffer: list[dict],
+    listening_window_segments: list[dict] | None,
+    trigger_class: str,
+    trigger_phrase: str,
+    session_id: str,
+    fired_at: float,
+    window_meta: dict | None = None,
+) -> None:
+    """Run a distillation + log the result to latency.jsonl. Epic 3 scope:
+    we log the distilled fields but do NOT yet call the match pipeline
+    (that's Epic 4/US-010) or send Telegram (Epic 4/US-011).
+
+    `window_meta` carries listening-window lifecycle info for DOGFOOD
+    annotation: `{close_reason, closed_at, duration_s, accumulated_count}`.
+    None for Class B (no window; direct snapshot). Epic 3 drift 5 added
+    this field so `latency.jsonl` carries enough lifecycle context to
+    distinguish hard-cap-on-silent-window from preempt-by-new-trigger
+    from natural silence close.
+
+    Wrapped in a top-level try/except so a crash inside the task itself
+    (not caught by distill()'s own try/except, e.g. a `log_latency` IO
+    error) still produces a structured fallback `distill_failed` record
+    with `reason: "task_crash"`. Epic 3 drift 4.
+    """
+    try:
+        await _run_distill_task_body(
+            pre_trigger_buffer,
+            listening_window_segments,
+            trigger_class,
+            trigger_phrase,
+            session_id,
+            fired_at,
+            window_meta,
+        )
+    except Exception as e:
+        err_name = type(e).__name__
+        log.exception(
+            "distill task crashed: session=%s class=%s phrase=%r",
+            session_id,
+            trigger_class,
+            trigger_phrase,
+        )
+        # Epic 3 drift 4 fix: bypass log_latency for the task-crash
+        # fallback record, writing directly to LOG_PATH with a raw file
+        # handle. log_latency() silently swallows its own IO exceptions
+        # (try/except in its body), so routing the fallback through it
+        # would lose the record on disk-full / permission errors — the
+        # exact conditions that might have crashed the task in the first
+        # place. A direct write gives us one more chance; if THAT fails,
+        # log.exception() has already written the trace to stderr/systemd.
+        # Epic 3 drift 5 fix: include window_meta fields in the fallback
+        # record so DOGFOOD annotation can see close_reason / duration_s
+        # / accumulated_count even when the task crashed.
+        fallback_record: dict = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "origin": "trigger",
+            "session_id": session_id,
+            "event": "distill_failed",
+            "reason": "task_crash",
+            "reason_detail": f"{err_name}: {e}",
+            "class": trigger_class,
+            "phrase": trigger_phrase,
+            "fired_at": fired_at,
+        }
+        if window_meta is not None:
+            fallback_record["close_reason"] = window_meta.get("close_reason")
+            fallback_record["closed_at"] = window_meta.get("closed_at")
+            fallback_record["duration_s"] = window_meta.get("duration_s")
+            fallback_record["accumulated_count"] = window_meta.get("accumulated_count")
+        try:
+            with open(LOG_PATH, "a") as _f:
+                _f.write(json.dumps(fallback_record) + "\n")
+        except Exception:
+            log.exception(
+                "distill task crash fallback DIRECT WRITE to %s also failed",
+                LOG_PATH,
+            )
+
+
+async def _run_distill_task_body(
+    pre_trigger_buffer: list[dict],
+    listening_window_segments: list[dict] | None,
+    trigger_class: str,
+    trigger_phrase: str,
+    session_id: str,
+    fired_at: float,
+    window_meta: dict | None,
+) -> None:
+    """Inner body of _run_distill_task. Split out so the outer wrapper can
+    catch any exception and emit a fallback failure record without the
+    try/except cluttering the normal-path logic."""
+    from distillation import distill as run_distill  # lazy import
+    settings = _trigger_settings()
+    timeout_s = float(settings["distill_timeout_s"])
+    max_ctx_tokens = int(settings["distill_max_context_tokens"])
+
+    # Epic 3 drift 3: an empty Class A listening window (other person
+    # never answered during the 45s hard cap) must NOT distill. We would
+    # only manufacture a match query from Michael's own question, which
+    # is silence-by-default's exact failure mode. Emit a structured
+    # `window_empty_no_distill` event so DOGFOOD annotation can count
+    # these and tune the prompt / timings.
+    if trigger_class == "A" and window_meta is not None:
+        accumulated_count = int(window_meta.get("accumulated_count", 0))
+        if accumulated_count == 0:
+            log_latency(
+                {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "origin": "trigger",
+                    "session_id": session_id,
+                    "event": "window_empty_no_distill",
+                    "class": trigger_class,
+                    "phrase": trigger_phrase,
+                    "fired_at": fired_at,
+                    "close_reason": window_meta.get("close_reason"),
+                    "closed_at": window_meta.get("closed_at"),
+                    "duration_s": window_meta.get("duration_s"),
+                    "accumulated_count": 0,
+                }
+            )
+            log.info(
+                "distill SKIPPED (empty window): session=%s phrase=%r close_reason=%s duration=%.1fs",
+                session_id,
+                trigger_phrase,
+                window_meta.get("close_reason"),
+                float(window_meta.get("duration_s") or 0.0),
+            )
+            return
+
+    outcome = await run_distill(
+        _llm_call_json,
+        state.distill_prompt_template,
+        pre_trigger_buffer,
+        listening_window_segments,
+        trigger_class,
+        trigger_phrase,
+        timeout_s=timeout_s,
+        max_context_tokens=max_ctx_tokens,
+    )
+    base_record = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "origin": "trigger",
+        "session_id": session_id,
+        "class": trigger_class,
+        "phrase": trigger_phrase,
+        "fired_at": fired_at,
+        "distill_latency_ms": outcome.get("distill_latency_ms"),
+    }
+    # Epic 3 drift 5: include listening window lifecycle metadata in the
+    # distill record so DOGFOOD annotation can distinguish hard-cap from
+    # silence-close from preempt-by-new-trigger, and see accumulated_count
+    # for correlating "felt like the window was too short" against actual
+    # content volume.
+    if window_meta is not None:
+        base_record["close_reason"] = window_meta.get("close_reason")
+        base_record["closed_at"] = window_meta.get("closed_at")
+        base_record["duration_s"] = window_meta.get("duration_s")
+        base_record["accumulated_count"] = window_meta.get("accumulated_count")
+
+    if outcome["ok"]:
+        result = outcome["result"]
+        log_latency(
+            {
+                **base_record,
+                "event": "distill_success",
+                "match_query": result.get("match_query"),
+                "need_source": result.get("need_source"),
+                "need_summary": result.get("need_summary"),
+                "domain_signals": result.get("domain_signals"),
+                "confidence": result.get("confidence"),
+                "distill_retried": outcome.get("retried", False),
+            }
+        )
+        log.info(
+            "distill: session=%s class=%s phrase=%r latency=%dms source=%s conf=%.2f query=%r",
+            session_id,
+            trigger_class,
+            trigger_phrase,
+            outcome["distill_latency_ms"],
+            result.get("need_source"),
+            float(result.get("confidence", 0.0)),
+            (result.get("match_query") or "")[:80],
+        )
+    else:
+        error = outcome.get("error", "unknown")
+        event_name = {
+            "timeout": "distill_timeout",
+            "json_parse": "distill_failed",
+            "schema": "distill_failed",
+            "llm_error": "distill_failed",
+        }.get(error, "distill_failed")
+        # US-008 AC: "a second failure logs {event: 'distill_failed',
+        # reason: 'json_parse'}". The canonical field name for the error
+        # cause is `reason`, not `distill_error`. Checkpoint 3A blocker 2.
+        log_latency(
+            {
+                **base_record,
+                "event": event_name,
+                "reason": error,
+                "reason_detail": outcome.get("detail"),
+            }
+        )
+        log.warning(
+            "distill: session=%s class=%s phrase=%r FAILED (%s, %dms)",
+            session_id,
+            trigger_class,
+            trigger_phrase,
+            error,
+            outcome.get("distill_latency_ms", 0),
+        )
 
 
 # --- Lifespan ---
@@ -363,16 +757,110 @@ async def lifespan(app: FastAPI):
 
     asyncio.create_task(_poll_trigger_config())
 
+    # Epic 3 listening-window watchdog. Runs every second, independently
+    # of /segment, so the 4s-silence and 45s-hard-cap close conditions
+    # fire even when no new segments arrive (e.g. the other person just
+    # stops talking mid-window). Without this, a Class A window would
+    # only close when a new segment landed, which can be arbitrarily far
+    # in the future. Blocker caught by Checkpoint 3A code review.
+    async def _watch_listening_window():
+        while True:
+            try:
+                await asyncio.sleep(1.0)
+                if state.active_window is None:
+                    continue
+                now = time.time()
+                should_close, reason = _listening_window_should_close(now)
+                if not should_close:
+                    continue
+                snapshot = _close_listening_window_and_distill(
+                    now, reason=reason or "unknown"
+                )
+                if snapshot is None:
+                    continue
+                asyncio.create_task(
+                    _run_distill_task(
+                        snapshot["pre_trigger_buffer"],
+                        snapshot["accumulated"],
+                        snapshot["trigger_class"],
+                        snapshot["trigger_phrase"],
+                        state.session_id,
+                        snapshot["started_at"],
+                        _window_meta_from_snapshot(snapshot),
+                    )
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("Listening window watchdog error: %s", e)
+
+    asyncio.create_task(_watch_listening_window())
+
+    # Epic 3 (US-008): load the distillation prompt template once at
+    # lifespan startup. Cached in state.distill_prompt_template and used
+    # by every /segment trigger fire that schedules a distill task. A
+    # missing template is fatal — the trigger pipeline depends on it.
+    try:
+        from distillation import load_prompt_template  # lazy import
+        state.distill_prompt_template = load_prompt_template()
+        log.info(
+            "Distillation prompt template loaded (%d chars)",
+            len(state.distill_prompt_template),
+        )
+    except FileNotFoundError as e:
+        log.error("Distillation prompt template not found: %s", e)
+        state.distill_prompt_template = ""
+
     # Warm Gemma so the first real query doesn't eat a ~6s cold-load and
     # blow the 5s classifier timeout. Without this, the first /match of a
     # demo session falls through to type=document and returns the wrong
     # thing. Run fire-and-forget — failure here is not fatal.
+    #
+    # Epic 3 (US-009): warmup now issues a realistic distillation-shaped
+    # JSON-mode call instead of just "ping". This primes Gemma's JSON
+    # output path so the first real trigger fire doesn't pay a cold
+    # JSON-mode initialization cost on top of the 2.0s distill budget.
     if TOPIC_EXTRACTION:
         async def _warm_gemma():
             t0 = time.time()
             try:
+                # Step 1: basic warmup (cheap, covers raw model load)
                 await _llm_call("ping", timeout=60.0)
-                log.info("Gemma warmed in %.0fms", (time.time() - t0) * 1000)
+                log.info("Gemma warmed (basic) in %.0fms", (time.time() - t0) * 1000)
+                # Step 2: realistic distillation-shaped JSON-mode call.
+                # Skip if the prompt template failed to load — in that
+                # case the trigger pipeline is already broken and a
+                # warmup is moot.
+                if not state.distill_prompt_template:
+                    log.warning("Gemma warm (distill): skipped — no prompt template")
+                    return
+                from distillation import build_prompt  # lazy import
+                warm_context = (
+                    "[U] so what do you do\n"
+                    "[S] I build autonomous trading systems\n"
+                    "[U] oh that's really cool, what kind of stuff\n"
+                    "[S] mostly equities but we're moving into crypto now\n"
+                    "[S] and honestly we're looking for seed investors\n"
+                    "[S] who understand quant finance at the senior level"
+                )
+                warm_prompt = build_prompt(
+                    state.distill_prompt_template,
+                    warm_context,
+                    "A",
+                    "what do you do",
+                )
+                t1 = time.time()
+                try:
+                    await _llm_call_json(warm_prompt, timeout=10.0)
+                    log.info(
+                        "Gemma warmed (distill JSON) in %.0fms",
+                        (time.time() - t1) * 1000,
+                    )
+                except Exception as e:
+                    log.warning(
+                        "Gemma warm (distill JSON) failed: %s — first real fire may be slower",
+                        e,
+                    )
             except Exception as e:
                 log.warning("Gemma warm-up failed: %s", e)
         asyncio.create_task(_warm_gemma())
@@ -790,6 +1278,35 @@ async def ingest_segment(request: Request):
         len(req.text),
     )
 
+    # --- Listening window close check (BEFORE accumulation) ---
+    # Epic 3 drift check 3B item 1: a non-user segment arriving on the
+    # silence-close boundary must NOT revive a stale window. We check close
+    # conditions against the old state first; if the window should already
+    # be closed, close it, and the incoming segment then has no active
+    # window to accumulate into (it becomes a plain rolling-buffer entry).
+    closed_window_snapshot: dict | None = None
+    if state.active_window is not None:
+        should_close, reason = _listening_window_should_close(now)
+        if should_close:
+            closed_window_snapshot = _close_listening_window_and_distill(now, reason=reason or "unknown")
+
+    # --- Listening window accumulation (Epic 3 / US-007) ---
+    # If a Class A listening window is still open after the close check
+    # and this is a non-user segment, append it to the window's accumulated
+    # content and update the silence timers. is_user segments are NOT added
+    # — they represent Michael talking, not the answer to his question.
+    if state.active_window is not None and not req.is_user:
+        nonuser_entry = {
+            "ts": now,
+            "text": req.text,
+            "is_user": False,
+            "speaker": req.speaker or "",
+        }
+        state.active_window["accumulated"].append(nonuser_entry)
+        if state.active_window["first_nonuser_segment_at"] is None:
+            state.active_window["first_nonuser_segment_at"] = now
+        state.active_window["last_nonuser_segment_at"] = now
+
     # --- Trigger detection (Epic 2 / US-004, US-005, US-006) ---
     # Run the detector on the just-arrived segment. Fires and cooldown
     # suppressions are logged to latency.jsonl with origin=trigger so
@@ -869,11 +1386,87 @@ async def ingest_segment(request: Request):
             }
         )
 
+    # --- Epic 3 distillation scheduling ---
+    # The distill call runs as a background task so /segment returns fast
+    # (plugin has a 5s timeout on the forward call). Two paths:
+    #   1. A Class A listening window just closed → distill its snapshot
+    #      (pre-trigger buffer + accumulated non-user content).
+    #   2. A Class B trigger just fired → snapshot the current rolling
+    #      buffer and distill immediately (no listening window — Class B
+    #      is the "act now" path, per US-005).
+    # Class A fires here handle window open/replace, which may have also
+    # enqueued a preempted-window distill via _close_listening_window_*.
+    # Each entry: (pre_buf, lw_segs, trigger_class, trigger_phrase,
+    # fired_at, window_meta_or_None). window_meta is None for Class B
+    # (no listening window) and a dict for closed/preempted Class A
+    # windows so downstream telemetry can annotate lifecycle.
+    distill_tasks: list = []
+    # Schedule distill for a window that closed in the pre-detection check.
+    if closed_window_snapshot is not None:
+        distill_tasks.append(
+            (
+                closed_window_snapshot["pre_trigger_buffer"],
+                closed_window_snapshot["accumulated"],
+                closed_window_snapshot["trigger_class"],
+                closed_window_snapshot["trigger_phrase"],
+                closed_window_snapshot["started_at"],
+                _window_meta_from_snapshot(closed_window_snapshot),
+            )
+        )
+
+    # Handle trigger fires: open Class A windows, snapshot+distill for Class B.
+    for fire in trigger_fires:
+        fire_class = fire.get("class")
+        fire_phrase = fire.get("phrase") or ""
+        if fire_class == "A":
+            # Opening a new window may close an existing one — if so, the
+            # _open_listening_window call will itself snapshot and we need
+            # to capture that snapshot too. Re-implement the preempt path
+            # here to keep the snapshot accessible.
+            if state.active_window is not None:
+                preempted = _close_listening_window_and_distill(
+                    now, reason="preempted_by_new_trigger"
+                )
+                if preempted is not None:
+                    distill_tasks.append(
+                        (
+                            preempted["pre_trigger_buffer"],
+                            preempted["accumulated"],
+                            preempted["trigger_class"],
+                            preempted["trigger_phrase"],
+                            preempted["started_at"],
+                            _window_meta_from_snapshot(preempted),
+                        )
+                    )
+            _open_listening_window(now, fire_phrase, "A")
+        elif fire_class == "B":
+            # Class B: snapshot the last 30s of rolling buffer and distill
+            # immediately. No listening window; the need is whatever was
+            # most recently expressed per US-005.
+            pre_trigger = _snapshot_pre_trigger_buffer(now)
+            distill_tasks.append((pre_trigger, None, "B", fire_phrase, now, None))
+
+    # Fire-and-forget the distill tasks so /segment can return immediately.
+    for pre_buf, lw_segs, tc, tp, fired_at, window_meta in distill_tasks:
+        asyncio.create_task(
+            _run_distill_task(
+                pre_buf,
+                lw_segs,
+                tc,
+                tp,
+                state.session_id,
+                fired_at,
+                window_meta,
+            )
+        )
+
     return {
         "status": "ok",
         "session_id": state.session_id,
         "buffer_size": len(state.rolling_buffer),
         "trigger_fires": len(trigger_fires),
+        "active_window": state.active_window is not None,
+        "distill_tasks_scheduled": len(distill_tasks),
     }
 
 
@@ -889,6 +1482,45 @@ async def debug_reset_cooldowns():
     return {"status": "ok", "cooldown_state": dict(state.cooldown_state)}
 
 
+@app.post("/debug/close-listening-window")
+async def debug_close_listening_window():
+    """Force-close the active listening window and schedule a distill task
+    on its content. Gated by OMI_DEBUG_ENDPOINTS. Used by the Epic 3 smoke
+    test to exercise the window-closure path without waiting out the
+    45-second hard cap or contriving exact silence timings.
+
+    Returns the window snapshot (pre_buffer_size + accumulated_count) for
+    assertion, or `{window: null}` if no window was active."""
+    if not DEBUG_ENDPOINTS:
+        raise HTTPException(404, "Not found")
+    if state.active_window is None:
+        return {"window": None}
+    now = time.time()
+    snapshot = _close_listening_window_and_distill(now, reason="debug_force_close")
+    if snapshot is None:
+        return {"window": None}
+    asyncio.create_task(
+        _run_distill_task(
+            snapshot["pre_trigger_buffer"],
+            snapshot["accumulated"],
+            snapshot["trigger_class"],
+            snapshot["trigger_phrase"],
+            state.session_id,
+            snapshot["started_at"],
+            _window_meta_from_snapshot(snapshot),
+        )
+    )
+    return {
+        "window": {
+            "close_reason": snapshot["close_reason"],
+            "duration_s": snapshot["duration_s"],
+            "trigger_phrase": snapshot["trigger_phrase"],
+            "pre_trigger_buffer_size": len(snapshot["pre_trigger_buffer"]),
+            "accumulated_count": snapshot["accumulated_count"],
+        }
+    }
+
+
 @app.get("/debug/buffer")
 async def debug_buffer():
     """Return the current rolling buffer + session state. Gated by
@@ -896,6 +1528,21 @@ async def debug_buffer():
     private conversation text and the sidecar is tailnet-reachable."""
     if not DEBUG_ENDPOINTS:
         raise HTTPException(404, "Not found")
+    # Listening window state is epic 3 — included so the smoke test can
+    # assert open/accumulated/close behavior without reaching into private
+    # state directly.
+    window_snapshot = None
+    if state.active_window is not None:
+        aw = state.active_window
+        window_snapshot = {
+            "started_at": aw["started_at"],
+            "trigger_class": aw["trigger_class"],
+            "trigger_phrase": aw["trigger_phrase"],
+            "pre_trigger_buffer_size": len(aw["pre_trigger_buffer"]),
+            "first_nonuser_segment_at": aw["first_nonuser_segment_at"],
+            "last_nonuser_segment_at": aw["last_nonuser_segment_at"],
+            "accumulated_count": len(aw["accumulated"]),
+        }
     return {
         "session_id": state.session_id,
         "last_segment_at": state.last_segment_at,
@@ -908,6 +1555,7 @@ async def debug_buffer():
             "mtime": state.trigger_config_mtime,
         },
         "cooldown_state": dict(state.cooldown_state),
+        "active_window": window_snapshot,
     }
 
 
