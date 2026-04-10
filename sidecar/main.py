@@ -1118,7 +1118,7 @@ async def lifespan(app: FastAPI):
     log.info("Loading Qwen3-Embedding-0.6B from %s", MODEL_PATH)
     state.model = SentenceTransformer(MODEL_PATH)
     state.device = str(state.model.device)
-    dim = state.model.get_sentence_embedding_dimension()
+    dim = state.model.get_embedding_dimension()
     log.info("Qwen3 model loaded on %s (dim=%d)", state.device, dim)
 
     # Load document index
@@ -1711,7 +1711,7 @@ async def health():
         people_index_size=state.people_index.ntotal if state.people_index else 0,
         device=state.device,
         model=os.path.basename(MODEL_PATH),
-        model_dim=state.model.get_sentence_embedding_dimension() if state.model else None,
+        model_dim=state.model.get_embedding_dimension() if state.model else None,
         zilliz_reachable=state.zilliz_client is not None,
     )
 
