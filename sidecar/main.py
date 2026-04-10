@@ -2,8 +2,8 @@
 Omi RAG Sidecar — FastAPI service for real-time transcript matching.
 
 Two search paths:
-  1. Document RAG — searches sq-co docs + reference hub via FAISS (768-dim BGE)
-  2. People matching — searches Boardy profiles via local FAISS (768-dim BGE) + Zilliz (384-dim MiniLM)
+  1. Document RAG — searches sq-co docs + reference hub via FAISS (1024-dim Qwen3)
+  2. People matching — searches Boardy profiles via local FAISS (1024-dim Qwen3) + Zilliz (1024-dim Qwen3)
 
 Gemma 4 E2B handles topic extraction, classification (people vs document), and output formatting.
 
@@ -34,16 +34,28 @@ log = logging.getLogger(__name__)
 # --- Config ---
 MODEL_PATH = os.environ.get(
     "OMI_MODEL_PATH",
-    os.path.expanduser("~/reference/embedding-finetune/outputs/bge-base-en-v1.5-reference"),
+    "Qwen/Qwen3-Embedding-0.6B",
 )
 INDEX_PATH = os.environ.get("OMI_INDEX_PATH", os.path.expanduser("~/omi-live-rag/data/faiss.index"))
-METADATA_PATH = os.environ.get("OMI_METADATA_PATH", os.path.expanduser("~/omi-live-rag/data/metadata.json"))
-VECTOR_MAP_PATH = os.environ.get("OMI_VECTOR_MAP_PATH", os.path.expanduser("~/omi-live-rag/data/vector_to_chunk.json"))
+METADATA_PATH = os.environ.get(
+    "OMI_METADATA_PATH", os.path.expanduser("~/omi-live-rag/data/metadata.json")
+)
+VECTOR_MAP_PATH = os.environ.get(
+    "OMI_VECTOR_MAP_PATH", os.path.expanduser("~/omi-live-rag/data/vector_to_chunk.json")
+)
 
-PEOPLE_INDEX_PATH = os.environ.get("OMI_PEOPLE_INDEX_PATH", os.path.expanduser("~/omi-live-rag/data/faiss_people.index"))
-PEOPLE_METADATA_PATH = os.environ.get("OMI_PEOPLE_METADATA_PATH", os.path.expanduser("~/omi-live-rag/data/people_metadata.json"))
-PEOPLE_VECTOR_MAP_PATH = os.environ.get("OMI_PEOPLE_VECTOR_MAP_PATH", os.path.expanduser("~/omi-live-rag/data/people_vector_map.json"))
-LINKEDIN_MAP_PATH = os.environ.get("OMI_LINKEDIN_MAP_PATH", os.path.expanduser("~/omi-live-rag/data/linkedin_urls.json"))
+PEOPLE_INDEX_PATH = os.environ.get(
+    "OMI_PEOPLE_INDEX_PATH", os.path.expanduser("~/omi-live-rag/data/faiss_people.index")
+)
+PEOPLE_METADATA_PATH = os.environ.get(
+    "OMI_PEOPLE_METADATA_PATH", os.path.expanduser("~/omi-live-rag/data/people_metadata.json")
+)
+PEOPLE_VECTOR_MAP_PATH = os.environ.get(
+    "OMI_PEOPLE_VECTOR_MAP_PATH", os.path.expanduser("~/omi-live-rag/data/people_vector_map.json")
+)
+LINKEDIN_MAP_PATH = os.environ.get(
+    "OMI_LINKEDIN_MAP_PATH", os.path.expanduser("~/omi-live-rag/data/linkedin_urls.json")
+)
 
 ZILLIZ_URI = os.environ.get("OMI_ZILLIZ_URI", os.environ.get("ZILLIZ_URI", ""))
 ZILLIZ_TOKEN = os.environ.get("OMI_ZILLIZ_TOKEN", os.environ.get("ZILLIZ_TOKEN", ""))
@@ -69,7 +81,9 @@ DEBUG_ENDPOINTS = os.environ.get("OMI_DEBUG_ENDPOINTS", "false").lower() == "tru
 # host for Telegram delivery to work. If either is empty, the distill
 # pipeline still runs but the final send emits a `telegram_fail` record
 # with reason=missing_credentials.
-TELEGRAM_BOT_TOKEN = os.environ.get("OMI_TELEGRAM_BOT_TOKEN", os.environ.get("TELEGRAM_BOT_TOKEN", ""))
+TELEGRAM_BOT_TOKEN = os.environ.get(
+    "OMI_TELEGRAM_BOT_TOKEN", os.environ.get("TELEGRAM_BOT_TOKEN", "")
+)
 TELEGRAM_CHAT_ID = os.environ.get("OMI_TELEGRAM_CHAT_ID", os.environ.get("TELEGRAM_CHAT_ID", ""))
 TELEGRAM_TIMEOUT_S = float(os.environ.get("OMI_TELEGRAM_TIMEOUT_S", "5.0"))
 
@@ -102,8 +116,7 @@ DEFAULT_TRIGGER_SETTINGS: dict = {
 
 # --- State ---
 class State:
-    model = None  # BGE 768-dim
-    miniLM = None  # MiniLM 384-dim (for Zilliz)
+    model = None  # Qwen3-Embedding-0.6B 1024-dim
     index = None  # Document FAISS index
     metadata = None  # Document chunk metadata
     vector_map = None  # Document vector → chunk mapping
@@ -180,6 +193,7 @@ state = State()
 
 
 # --- Trigger pipeline helpers (Epic 1) ---
+
 
 def _mint_session_id() -> str:
     """Wall-clock session id, unique enough for logs without a uuid import.
@@ -298,9 +312,7 @@ def _snapshot_pre_trigger_buffer(now: float) -> list[dict]:
     return [dict(seg) for seg in state.rolling_buffer if seg.get("ts", 0) >= cutoff]
 
 
-def _open_listening_window(
-    now: float, trigger_phrase: str, trigger_class: str
-) -> None:
+def _open_listening_window(now: float, trigger_phrase: str, trigger_class: str) -> None:
     """Open a new Class A listening window, closing any existing one
     first. Called when a Class A trigger fires."""
     if state.active_window is not None:
@@ -407,15 +419,14 @@ def _is_duplicate_recent_send(need_summary: str, match_body: str, now: float) ->
     """Return True if an equivalent Telegram was sent within the dedupe
     window. Prunes expired entries on every call so the list stays small."""
     import hashlib  # noqa: PLC0415
+
     h = hashlib.md5(
         f"{need_summary}|{match_body[:200]}".encode("utf-8"),
         usedforsecurity=False,
     ).hexdigest()
     cutoff = now - _TELEGRAM_DEDUPE_WINDOW_S
     # Prune expired
-    state.recent_telegram_sends = [
-        e for e in state.recent_telegram_sends if e[1] >= cutoff
-    ]
+    state.recent_telegram_sends = [e for e in state.recent_telegram_sends if e[1] >= cutoff]
     for prev_h, prev_ts in state.recent_telegram_sends:
         if prev_h == h:
             return True
@@ -425,6 +436,7 @@ def _is_duplicate_recent_send(need_summary: str, match_body: str, now: float) ->
 def _telegram_dedupe_hash(need_summary: str, match_body: str) -> str:
     """Stable hash key for the dedupe cache."""
     import hashlib  # noqa: PLC0415
+
     return hashlib.md5(
         f"{need_summary}|{match_body[:200]}".encode("utf-8"),
         usedforsecurity=False,
@@ -450,9 +462,7 @@ def _rollback_telegram_reservation(need_summary: str, match_body: str) -> None:
     a send that hit an HTTP 500 would still suppress the user's
     follow-up attempt as `duplicate_recent`. Epic 4 drift 3 round 2."""
     h = _telegram_dedupe_hash(need_summary, match_body)
-    state.recent_telegram_sends = [
-        e for e in state.recent_telegram_sends if e[0] != h
-    ]
+    state.recent_telegram_sends = [e for e in state.recent_telegram_sends if e[0] != h]
 
 
 def _close_listening_window_and_distill(now: float, reason: str) -> dict | None:
@@ -495,6 +505,7 @@ async def _llm_call_json(prompt: str, timeout: float) -> str:
     returns a clean JSON object) and a tighter timeout. Raises on network
     error or timeout — callers are expected to catch and log."""
     import httpx  # noqa: PLC0415
+
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(
             f"{OLLAMA_URL}/api/chat",
@@ -607,6 +618,7 @@ async def _run_distill_task_body(
     catch any exception and emit a fallback failure record without the
     try/except cluttering the normal-path logic."""
     from distillation import distill as run_distill  # lazy import
+
     settings = _trigger_settings()
     timeout_s = float(settings["distill_timeout_s"])
     max_ctx_tokens = int(settings["distill_max_context_tokens"])
@@ -891,7 +903,7 @@ async def _run_match_and_send(
             speech=need_summary,
             search_text=match_query,
             extract_ms=float(distill_latency_ms),
-            t_start=fired_at,   # AC says t_start=trigger_fire_time
+            t_start=fired_at,  # AC says t_start=trigger_fire_time
             top_k=3,
             origin="trigger",
             trigger_attempt_id=trigger_attempt_id,
@@ -955,6 +967,7 @@ async def _run_match_and_send(
     # Lazy-initialize the lock on first acquire because asyncio.Lock()
     # requires a running event loop.
     import asyncio as _asyncio  # noqa: PLC0415
+
     if state.telegram_send_lock is None:
         state.telegram_send_lock = _asyncio.Lock()
     send_outcome: dict = {}
@@ -1102,23 +1115,11 @@ async def _run_match_and_send(
 async def lifespan(app: FastAPI):
     from sentence_transformers import SentenceTransformer
 
-    # Load BGE model
-    log.info("Loading BGE model from %s", MODEL_PATH)
+    log.info("Loading Qwen3-Embedding-0.6B from %s", MODEL_PATH)
     state.model = SentenceTransformer(MODEL_PATH)
     state.device = str(state.model.device)
-    log.info("BGE model loaded on %s", state.device)
-
-    # Load Qwen3-Embedding-0.6B for Zilliz queries (Boardy production,
-    # post-cutover 2026-04-07). Variable still named `miniLM` for
-    # compatibility with the healthcheck field — rename separately if
-    # needed. Qwen3 is instruction-aware; the prompt is applied on the
-    # query side only in `search_people_zilliz`.
-    try:
-        log.info("Loading Qwen3-Embedding-0.6B for Zilliz queries...")
-        state.miniLM = SentenceTransformer("Qwen/Qwen3-Embedding-0.6B")
-        log.info("Qwen3 loaded (dim=%d)", state.miniLM.get_sentence_embedding_dimension())
-    except Exception as e:
-        log.warning("Qwen3 load failed (Zilliz search disabled): %s", e)
+    dim = state.model.get_sentence_embedding_dimension()
+    log.info("Qwen3 model loaded on %s (dim=%d)", state.device, dim)
 
     # Load document index
     if os.path.exists(INDEX_PATH):
@@ -1158,9 +1159,12 @@ async def lifespan(app: FastAPI):
     # Connect to Zilliz (with timeout — pymilvus MilvusClient() does a blocking gRPC init
     # that can hang indefinitely on DNS/TLS issues, so never let it block sidecar startup)
     if ZILLIZ_URI and ZILLIZ_TOKEN:
+
         def _init_milvus():
             from pymilvus import MilvusClient
+
             return MilvusClient(uri=ZILLIZ_URI, token=ZILLIZ_TOKEN, timeout=5)
+
         try:
             state.zilliz_client = await asyncio.wait_for(
                 asyncio.to_thread(_init_milvus), timeout=8.0
@@ -1246,9 +1250,7 @@ async def lifespan(app: FastAPI):
                 should_close, reason = _listening_window_should_close(now)
                 if not should_close:
                     continue
-                snapshot = _close_listening_window_and_distill(
-                    now, reason=reason or "unknown"
-                )
+                snapshot = _close_listening_window_and_distill(now, reason=reason or "unknown")
                 if snapshot is None:
                     continue
                 asyncio.create_task(
@@ -1276,6 +1278,7 @@ async def lifespan(app: FastAPI):
     # missing template is fatal — the trigger pipeline depends on it.
     try:
         from distillation import load_prompt_template  # lazy import
+
         state.distill_prompt_template = load_prompt_template()
         log.info(
             "Distillation prompt template loaded (%d chars)",
@@ -1295,6 +1298,7 @@ async def lifespan(app: FastAPI):
     # output path so the first real trigger fire doesn't pay a cold
     # JSON-mode initialization cost on top of the 2.0s distill budget.
     if TOPIC_EXTRACTION:
+
         async def _warm_gemma():
             t0 = time.time()
             try:
@@ -1309,6 +1313,7 @@ async def lifespan(app: FastAPI):
                     log.warning("Gemma warm (distill): skipped — no prompt template")
                     return
                 from distillation import build_prompt  # lazy import
+
                 warm_context = (
                     "[U] so what do you do\n"
                     "[S] I build autonomous trading systems\n"
@@ -1347,6 +1352,7 @@ async def lifespan(app: FastAPI):
                 # failed" case. Epic 4 drift 5 fix.
                 state.warmup_complete = True
                 log.info("Gemma warmup phase complete — trigger pipeline ready")
+
         asyncio.create_task(_warm_gemma())
     else:
         # TOPIC_EXTRACTION disabled — no warmup to wait for, mark ready.
@@ -1361,8 +1367,10 @@ app = FastAPI(title="Omi RAG Sidecar", lifespan=lifespan)
 
 # --- LLM helpers ---
 
+
 async def _llm_call(prompt: str, timeout: float = 5.0) -> str:
     import httpx
+
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(
@@ -1423,7 +1431,7 @@ async def extract_and_classify(text: str) -> tuple[str, str]:
 async def format_document_match(speech: str, chunk_text: str, source: str) -> str | None:
     result = await _llm_call(
         "You are a real-time knowledge assistant. Someone is speaking and a relevant document was found.\n\n"
-        f"They said: \"{speech}\"\n\n"
+        f'They said: "{speech}"\n\n'
         f"Matched document ({source}):\n{chunk_text[:500]}\n\n"
         "Write a single useful one-liner (under 100 chars) connecting what they said to the key insight. "
         "Be specific. No labels or prefixes."
@@ -1460,6 +1468,7 @@ async def format_people_match(speech: str, people: list[dict]) -> str | None:
 
 
 # --- Search functions ---
+
 
 def search_document_faiss(query_vec: np.ndarray, top_k: int = 1) -> tuple[float, int, str]:
     """Search document FAISS index. Returns (score, chunk_idx, strategy)."""
@@ -1539,18 +1548,13 @@ async def search_people_zilliz(query_text: str, top_k: int = 5) -> list[dict]:
     query side only. This matches Boardy production's query-side usage in
     `app/db/graph_queries.py` and what Phase 0/1 eval tested.
     """
-    if state.zilliz_client is None or state.miniLM is None:
+    if state.zilliz_client is None or state.model is None:
         return []
 
-    # Same prompt as Boardy's LocalProvider default + Phase 0/1 meta.json
-    QWEN_QUERY_INSTRUCTION = (
-        "Instruct: Given a person's networking need, retrieve offers from "
-        "other people that could fulfill the need.\nQuery: "
-    )
-
     try:
-        prompted = QWEN_QUERY_INSTRUCTION + query_text
-        query_vec = state.miniLM.encode([prompted], normalize_embeddings=True).tolist()
+        query_vec = state.model.encode(
+            [query_text], normalize_embeddings=True, prompt_name="query"
+        ).tolist()
 
         results = []
         for collection in ["boardy_offers", "boardy_needs"]:
@@ -1564,12 +1568,15 @@ async def search_people_zilliz(query_text: str, top_k: int = 5) -> list[dict]:
                 )
                 if hits and hits[0]:
                     for hit in hits[0]:
-                        results.append({
-                            "person_id": hit["entity"].get("person_id", ""),
-                            "label": hit["entity"].get("label", "") or hit["entity"].get("canonical", ""),
-                            "score": float(hit.get("distance", 0)),
-                            "source": collection,
-                        })
+                        results.append(
+                            {
+                                "person_id": hit["entity"].get("person_id", ""),
+                                "label": hit["entity"].get("label", "")
+                                or hit["entity"].get("canonical", ""),
+                                "score": float(hit.get("distance", 0)),
+                                "source": collection,
+                            }
+                        )
             except Exception as e:
                 log.warning("Zilliz search on %s failed: %s", collection, e)
 
@@ -1586,7 +1593,9 @@ async def search_people_zilliz(query_text: str, top_k: int = 5) -> list[dict]:
         return []
 
 
-def merge_people_results(faiss_results: list[dict], zilliz_results: list[dict], top_k: int = 3) -> list[dict]:
+def merge_people_results(
+    faiss_results: list[dict], zilliz_results: list[dict], top_k: int = 3
+) -> list[dict]:
     """Merge and deduplicate people results from FAISS and Zilliz."""
     # Build lookup by person_id from FAISS (has full metadata)
     by_person = {}
@@ -1620,6 +1629,7 @@ def merge_people_results(faiss_results: list[dict], zilliz_results: list[dict], 
 
 # --- Helpers ---
 
+
 def log_latency(entry: dict):
     try:
         with open(LOG_PATH, "a") as f:
@@ -1634,7 +1644,11 @@ def format_oneliner(metadata_entry: dict, score: float) -> str:
     file_path = metadata_entry.get("file_path", "")
     if file_path:
         parts = file_path.split("/")
-        source_tag = parts[1] if parts[0] == "reference-hub" and len(parts) > 1 else parts[-1].replace(".md", "").replace("-", " ").replace("_", " ")
+        source_tag = (
+            parts[1]
+            if parts[0] == "reference-hub" and len(parts) > 1
+            else parts[-1].replace(".md", "").replace("-", " ").replace("_", " ")
+        )
     else:
         source_tag = ""
     text = preview.strip()
@@ -1646,6 +1660,7 @@ def format_oneliner(metadata_entry: dict, score: float) -> str:
 
 
 # --- Models ---
+
 
 class SegmentRequest(BaseModel):
     """Single Omi transcript segment forwarded by the plugin. Mirrors the
@@ -1679,11 +1694,12 @@ class HealthResponse(BaseModel):
     people_index_size: int | None = None
     device: str | None = None
     model: str | None = None
-    miniLM_loaded: bool = False
+    model_dim: int | None = None
     zilliz_reachable: bool = False
 
 
 # --- Endpoints ---
+
 
 @app.get("/health", response_model=HealthResponse)
 async def health():
@@ -1695,12 +1711,13 @@ async def health():
         people_index_size=state.people_index.ntotal if state.people_index else 0,
         device=state.device,
         model=os.path.basename(MODEL_PATH),
-        miniLM_loaded=state.miniLM is not None,
+        model_dim=state.model.get_sentence_embedding_dimension() if state.model else None,
         zilliz_reachable=state.zilliz_client is not None,
     )
 
 
 # --- Trigger pipeline endpoints (Epic 1) ---
+
 
 @app.post("/segment")
 async def ingest_segment(request: Request):
@@ -1775,7 +1792,9 @@ async def ingest_segment(request: Request):
     if state.active_window is not None:
         should_close, reason = _listening_window_should_close(now)
         if should_close:
-            closed_window_snapshot = _close_listening_window_and_distill(now, reason=reason or "unknown")
+            closed_window_snapshot = _close_listening_window_and_distill(
+                now, reason=reason or "unknown"
+            )
 
     # --- Listening window accumulation (Epic 3 / US-007) ---
     # If a Class A listening window is still open after the close check
@@ -1807,9 +1826,7 @@ async def ingest_segment(request: Request):
         "speaker": req.speaker or "",
         "ts": now,
     }
-    detect_events = detect_triggers(
-        segment_for_detect, state.triggers, now, state.cooldown_state
-    )
+    detect_events = detect_triggers(segment_for_detect, state.triggers, now, state.cooldown_state)
     trigger_fires: list[dict] = []
     # Map detector `kind` → latency.jsonl `event` name. US-004/US-005 ACs
     # require `trigger_fire` / `cooldown_suppressed`; Epic 2 drift check 2B
@@ -2070,7 +2087,13 @@ async def match(req: MatchRequest):
         t_extract = time.time()
         search_text, query_type = await extract_and_classify(text)
         extract_ms = (time.time() - t_extract) * 1000
-        log.info("Classified in %.0fms: '%s' → topic='%s', type=%s", extract_ms, text[:40], search_text, query_type)
+        log.info(
+            "Classified in %.0fms: '%s' → topic='%s', type=%s",
+            extract_ms,
+            text[:40],
+            search_text,
+            query_type,
+        )
 
     # Step 2: Route to appropriate search
     if query_type == "people":
@@ -2103,8 +2126,7 @@ async def _handle_people_search(
     """
     t_search = time.time()
 
-    # Embed with BGE for FAISS people search
-    query_vec = state.model.encode([search_text], normalize_embeddings=True)
+    query_vec = state.model.encode([search_text], normalize_embeddings=True, prompt_name="query")
     query_vec = np.array(query_vec, dtype=np.float32)
 
     # Run FAISS and Zilliz in parallel
@@ -2181,7 +2203,7 @@ async def _handle_document_search(
 ) -> MatchResponse:
     """Handle document-type queries: search document FAISS, format."""
     t_embed = time.time()
-    query_vec = state.model.encode([search_text], normalize_embeddings=True)
+    query_vec = state.model.encode([search_text], normalize_embeddings=True, prompt_name="query")
     query_vec = np.array(query_vec, dtype=np.float32)
     embed_ms = (time.time() - t_embed) * 1000
 
@@ -2191,19 +2213,23 @@ async def _handle_document_search(
 
     total_ms = (time.time() - t_start) * 1000
 
-    log_latency({
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "type": "document",
-        "extract_ms": round(extract_ms, 1),
-        "embed_ms": round(embed_ms, 1),
-        "search_ms": round(search_ms, 1),
-        "total_sidecar_ms": round(total_ms, 1),
-        "match_score": round(best_score, 3),
-        "match_strategy": best_strategy,
-        "match_source": state.metadata[best_chunk_idx].get("file_path", "") if best_chunk_idx >= 0 else "",
-        "query_preview": speech[:60],
-        "search_query": search_text[:60] if search_text != speech else "",
-    })
+    log_latency(
+        {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "type": "document",
+            "extract_ms": round(extract_ms, 1),
+            "embed_ms": round(embed_ms, 1),
+            "search_ms": round(search_ms, 1),
+            "total_sidecar_ms": round(total_ms, 1),
+            "match_score": round(best_score, 3),
+            "match_strategy": best_strategy,
+            "match_source": state.metadata[best_chunk_idx].get("file_path", "")
+            if best_chunk_idx >= 0
+            else "",
+            "query_preview": speech[:60],
+            "search_query": search_text[:60] if search_text != speech else "",
+        }
+    )
 
     if best_score < threshold or best_chunk_idx < 0:
         return MatchResponse(match=None, match_type="document", latency_ms=round(total_ms, 1))
@@ -2212,7 +2238,9 @@ async def _handle_document_search(
 
     if TOPIC_EXTRACTION:
         t_format = time.time()
-        oneliner = await format_document_match(speech, meta.get("preview", ""), meta.get("file_path", ""))
+        oneliner = await format_document_match(
+            speech, meta.get("preview", ""), meta.get("file_path", "")
+        )
         format_ms = (time.time() - t_format) * 1000
         log.info("Formatted in %.0fms: %s", format_ms, oneliner)
         if not oneliner:
@@ -2240,6 +2268,7 @@ async def reindex():
         raise HTTPException(409, "Reindex already in progress")
     try:
         from indexer_v2 import build_index
+
         build_index(MODEL_PATH, os.path.dirname(INDEX_PATH))
         state.index = faiss.read_index(INDEX_PATH)
         with open(METADATA_PATH) as f:
