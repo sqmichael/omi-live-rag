@@ -6,7 +6,7 @@ Usage:
 
 Sources:
     1. ~/sq-co/docs/**/*.md — markdown documents, chunked and embedded
-    2. ~/reference/embedding-finetune/content-store/content_vectors.db — pre-computed 768-dim embeddings
+    2. ~/reference/embedding-finetune/content-store/content_vectors.db — pre-computed 1024-dim embeddings
 """
 
 import argparse
@@ -24,14 +24,10 @@ import numpy as np
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-DEFAULT_MODEL_PATH = os.path.expanduser(
-    "~/reference/embedding-finetune/outputs/bge-base-en-v1.5-reference"
-)
+DEFAULT_MODEL_PATH = os.environ.get("OMI_MODEL_PATH", "Qwen/Qwen3-Embedding-0.6B")
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/omi-live-rag/data")
 SQCO_DOCS = os.path.expanduser("~/sq-co/docs")
-CONTENT_DB = os.path.expanduser(
-    "~/reference/embedding-finetune/content-store/content_vectors.db"
-)
+CONTENT_DB = os.path.expanduser("~/reference/embedding-finetune/content-store/content_vectors.db")
 
 CHUNK_SIZE = 512  # tokens (approximate via chars / 4)
 CHUNK_OVERLAP = 50
@@ -52,12 +48,14 @@ def chunk_text(text: str, file_path: str) -> list[dict]:
             continue
 
         if len(current) + len(para) + 2 > CHUNK_CHAR_SIZE and current:
-            chunks.append({
-                "text": current.strip(),
-                "file_path": file_path,
-                "chunk_index": chunk_idx,
-                "preview": current.strip()[:500],
-            })
+            chunks.append(
+                {
+                    "text": current.strip(),
+                    "file_path": file_path,
+                    "chunk_index": chunk_idx,
+                    "preview": current.strip()[:500],
+                }
+            )
             chunk_idx += 1
             # Keep overlap from end of current chunk
             overlap_start = max(0, len(current) - CHUNK_CHAR_OVERLAP)
@@ -66,12 +64,14 @@ def chunk_text(text: str, file_path: str) -> list[dict]:
             current = current + "\n\n" + para if current else para
 
     if current.strip():
-        chunks.append({
-            "text": current.strip(),
-            "file_path": file_path,
-            "chunk_index": chunk_idx,
-            "preview": current.strip()[:500],
-        })
+        chunks.append(
+            {
+                "text": current.strip(),
+                "file_path": file_path,
+                "chunk_index": chunk_idx,
+                "preview": current.strip()[:500],
+            }
+        )
 
     return chunks
 
@@ -105,7 +105,7 @@ def load_sqco_docs() -> list[dict]:
     return all_chunks
 
 
-def load_reference_hub() -> tuple[list[dict], np.ndarray]:
+def load_reference_hub(model) -> tuple[list[dict], np.ndarray]:
     """Load pre-computed embeddings from content_vectors.db."""
     if not os.path.exists(CONTENT_DB):
         log.warning("Content DB not found: %s", CONTENT_DB)
@@ -127,18 +127,25 @@ def load_reference_hub() -> tuple[list[dict], np.ndarray]:
     for row in rows:
         cid, source, title, content, chunk_idx, emb_blob = row
         dim = len(emb_blob) // 4  # float32 = 4 bytes
-        if dim != 768:
-            log.warning("Skipping embedding %s: expected 768 dims, got %d", cid, dim)
+        if dim != model.get_sentence_embedding_dimension():
+            log.warning(
+                "Skipping embedding %s: expected %d dims, got %d",
+                cid,
+                model.get_sentence_embedding_dimension(),
+                dim,
+            )
             continue
         vec = np.array(struct.unpack(f"{dim}f", emb_blob), dtype=np.float32)
         embeddings.append(vec)
-        metadata.append({
-            "source_type": "reference-hub",
-            "file_path": f"reference-hub/{source}/{cid}",
-            "chunk_index": chunk_idx or 0,
-            "preview": (content or "")[:500],
-            "title": title or source or cid,
-        })
+        metadata.append(
+            {
+                "source_type": "reference-hub",
+                "file_path": f"reference-hub/{source}/{cid}",
+                "chunk_index": chunk_idx or 0,
+                "preview": (content or "")[:500],
+                "title": title or source or cid,
+            }
+        )
 
     log.info("Loaded %d pre-computed embeddings from reference hub", len(embeddings))
     if embeddings:
@@ -151,7 +158,7 @@ def build_index(model_path: str, output_dir: str):
     t0 = time.time()
 
     # Load the model
-    log.info("Loading BGE model from %s", model_path)
+    log.info("Loading Qwen3 model from %s", model_path)
     from sentence_transformers import SentenceTransformer
 
     model = SentenceTransformer(model_path)
@@ -162,18 +169,24 @@ def build_index(model_path: str, output_dir: str):
     sqco_chunks = load_sqco_docs()
     sqco_texts = [c["text"] for c in sqco_chunks]
 
-    sqco_embeddings = np.array([], dtype=np.float32).reshape(0, 768)
+    sqco_embeddings = np.array([], dtype=np.float32).reshape(
+        0, model.get_sentence_embedding_dimension()
+    )
     if sqco_texts:
         log.info("Embedding %d sq-co chunks...", len(sqco_texts))
         sqco_embeddings = model.encode(
-            sqco_texts, batch_size=64, show_progress_bar=True, normalize_embeddings=True
+            sqco_texts,
+            batch_size=64,
+            show_progress_bar=True,
+            normalize_embeddings=True,
+            prompt_name="document",
         )
         sqco_embeddings = np.array(sqco_embeddings, dtype=np.float32)
 
     # Source 2: reference hub — pre-computed embeddings
-    ref_metadata, ref_embeddings = load_reference_hub()
+    ref_metadata, ref_embeddings = load_reference_hub(model)
 
-    # Normalize reference embeddings (BGE uses normalized, but verify)
+    # Normalize reference embeddings (Qwen3 uses normalized, but verify)
     if ref_embeddings.size > 0:
         norms = np.linalg.norm(ref_embeddings, axis=1, keepdims=True)
         norms[norms == 0] = 1
@@ -205,7 +218,7 @@ def build_index(model_path: str, output_dir: str):
     log.info("Total vectors: %d (dim=%d)", all_vectors.shape[0], all_vectors.shape[1])
 
     # Build FAISS index (Inner Product = cosine similarity for normalized vectors)
-    index = faiss.IndexFlatIP(768)
+    index = faiss.IndexFlatIP(model.get_sentence_embedding_dimension())
     index.add(all_vectors)
     log.info("FAISS index built: %d vectors", index.ntotal)
 
@@ -226,7 +239,7 @@ def build_index(model_path: str, output_dir: str):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Build FAISS index for Omi Live RAG")
-    parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH, help="Path to BGE model")
+    parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH, help="Path to embedding model")
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, help="Output directory")
     args = parser.parse_args()
     build_index(args.model_path, args.output_dir)
