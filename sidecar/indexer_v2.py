@@ -30,31 +30,34 @@ import numpy as np
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-DEFAULT_MODEL_PATH = os.path.expanduser(
-    "~/reference/embedding-finetune/outputs/bge-base-en-v1.5-reference"
+DEFAULT_MODEL_PATH = os.environ.get(
+    "OMI_MODEL_PATH",
+    "Qwen/Qwen3-Embedding-0.6B",
 )
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/omi-live-rag/data")
 SQCO_DOCS = os.path.expanduser("~/sq-co/docs")
-CONTENT_DB = os.path.expanduser(
-    "~/reference/embedding-finetune/content-store/content_vectors.db"
-)
+CONTENT_DB = os.path.expanduser("~/reference/embedding-finetune/content-store/content_vectors.db")
 OLLAMA_URL = os.environ.get("OMI_OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OMI_OLLAMA_MODEL", "gemma4:e2b")
 
 
 # --- LLM helpers ---
 
+
 def llm_generate(prompt: str) -> str:
     """Call Ollama chat API with thinking disabled."""
-    data = json.dumps({
-        "model": OLLAMA_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": False,
-        "think": False,
-        "options": {"temperature": 0},
-    }).encode()
+    data = json.dumps(
+        {
+            "model": OLLAMA_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0},
+        }
+    ).encode()
     req = urllib.request.Request(
-        f"{OLLAMA_URL}/api/chat", data=data,
+        f"{OLLAMA_URL}/api/chat",
+        data=data,
         headers={"Content-Type": "application/json"},
     )
     try:
@@ -99,6 +102,7 @@ def generate_triplets(chunk_text: str) -> list[str]:
 
 # --- Semantic chunking ---
 
+
 def chunk_by_sections(text: str, file_path: str) -> list[dict]:
     """Split markdown by headers (##, ###) instead of fixed character size."""
     lines = text.split("\n")
@@ -110,16 +114,18 @@ def chunk_by_sections(text: str, file_path: str) -> list[dict]:
     def flush():
         content = "\n".join(current_lines).strip()
         if len(content) > 50:
-            chunks.append({
-                "text": content,
-                "file_path": file_path,
-                "chunk_index": len(chunks),
-                "title": current_title,
-                "preview": content[:500],
-            })
+            chunks.append(
+                {
+                    "text": content,
+                    "file_path": file_path,
+                    "chunk_index": len(chunks),
+                    "title": current_title,
+                    "preview": content[:500],
+                }
+            )
 
     for line in lines:
-        header_match = re.match(r'^(#{1,3})\s+(.+)', line)
+        header_match = re.match(r"^(#{1,3})\s+(.+)", line)
         if header_match:
             # Flush previous section
             if current_lines:
@@ -155,25 +161,29 @@ def chunk_by_paragraphs(text: str, file_path: str) -> list[dict]:
         if not para:
             continue
         if len(current) + len(para) + 2 > MAX_CHARS and current:
-            chunks.append({
-                "text": current.strip(),
-                "file_path": file_path,
-                "chunk_index": len(chunks),
-                "title": Path(file_path).stem.replace("-", " ").replace("_", " ").title(),
-                "preview": current.strip()[:500],
-            })
+            chunks.append(
+                {
+                    "text": current.strip(),
+                    "file_path": file_path,
+                    "chunk_index": len(chunks),
+                    "title": Path(file_path).stem.replace("-", " ").replace("_", " ").title(),
+                    "preview": current.strip()[:500],
+                }
+            )
             current = para
         else:
             current = current + "\n\n" + para if current else para
 
     if current.strip():
-        chunks.append({
-            "text": current.strip(),
-            "file_path": file_path,
-            "chunk_index": len(chunks),
-            "title": Path(file_path).stem.replace("-", " ").replace("_", " ").title(),
-            "preview": current.strip()[:500],
-        })
+        chunks.append(
+            {
+                "text": current.strip(),
+                "file_path": file_path,
+                "chunk_index": len(chunks),
+                "title": Path(file_path).stem.replace("-", " ").replace("_", " ").title(),
+                "preview": current.strip()[:500],
+            }
+        )
 
     return chunks
 
@@ -184,6 +194,7 @@ def should_use_whole_file(file_path: str) -> bool:
 
 
 # --- Document loading ---
+
 
 def load_sqco_docs() -> list[dict]:
     """Read and semantically chunk all .md files from sq-co/docs."""
@@ -204,13 +215,15 @@ def load_sqco_docs() -> list[dict]:
             rel_path = str(f.relative_to(docs_path.parent.parent))
 
             if should_use_whole_file(rel_path):
-                chunks = [{
-                    "text": text.strip(),
-                    "file_path": rel_path,
-                    "chunk_index": 0,
-                    "title": f.stem.replace("-", " ").replace("_", " ").title(),
-                    "preview": text.strip()[:500],
-                }]
+                chunks = [
+                    {
+                        "text": text.strip(),
+                        "file_path": rel_path,
+                        "chunk_index": 0,
+                        "title": f.stem.replace("-", " ").replace("_", " ").title(),
+                        "preview": text.strip()[:500],
+                    }
+                ]
             else:
                 chunks = chunk_by_sections(text, rel_path)
 
@@ -224,7 +237,7 @@ def load_sqco_docs() -> list[dict]:
     return all_chunks
 
 
-def load_reference_hub() -> tuple[list[dict], np.ndarray]:
+def load_reference_hub(model) -> tuple[list[dict], np.ndarray]:
     """Load pre-computed embeddings from content_vectors.db."""
     if not os.path.exists(CONTENT_DB):
         log.warning("Content DB not found: %s", CONTENT_DB)
@@ -246,18 +259,25 @@ def load_reference_hub() -> tuple[list[dict], np.ndarray]:
     for row in rows:
         cid, source, title, content, chunk_idx, emb_blob = row
         dim = len(emb_blob) // 4
-        if dim != 768:
-            log.warning("Skipping embedding %s: expected 768 dims, got %d", cid, dim)
+        if dim != model.get_sentence_embedding_dimension():
+            log.warning(
+                "Skipping embedding %s: expected %d dims, got %d",
+                cid,
+                model.get_sentence_embedding_dimension(),
+                dim,
+            )
             continue
         vec = np.array(struct.unpack(f"{dim}f", emb_blob), dtype=np.float32)
         embeddings.append(vec)
-        metadata.append({
-            "source_type": "reference-hub",
-            "file_path": f"reference-hub/{source}/{cid}",
-            "chunk_index": chunk_idx or 0,
-            "preview": (content or "")[:500],
-            "title": title or source or cid,
-        })
+        metadata.append(
+            {
+                "source_type": "reference-hub",
+                "file_path": f"reference-hub/{source}/{cid}",
+                "chunk_index": chunk_idx or 0,
+                "preview": (content or "")[:500],
+                "title": title or source or cid,
+            }
+        )
 
     log.info("Loaded %d pre-computed embeddings from reference hub", len(embeddings))
     if embeddings:
@@ -267,12 +287,14 @@ def load_reference_hub() -> tuple[list[dict], np.ndarray]:
 
 # --- Main build ---
 
+
 def build_index(model_path: str, output_dir: str):
     """Build multi-strategy FAISS index."""
     t0 = time.time()
 
-    log.info("Loading BGE model from %s", model_path)
+    log.info("Loading Qwen3 model from %s", model_path)
     from sentence_transformers import SentenceTransformer
+
     model = SentenceTransformer(model_path)
     log.info("Model loaded on %s", model.device)
 
@@ -293,48 +315,59 @@ def build_index(model_path: str, output_dir: str):
         chunk_idx = chunk_meta["id"]
 
         # Strategy 1: Original text (baseline)
-        all_search_entries.append({
-            "text": chunk_text[:500],
-            "chunk_idx": chunk_idx,
-            "strategy": "original",
-        })
+        all_search_entries.append(
+            {
+                "text": chunk_text[:500],
+                "chunk_idx": chunk_idx,
+                "strategy": "original",
+            }
+        )
 
         # Strategy 2: Generated questions
         questions = generate_questions(chunk_text)
         for q in questions:
-            all_search_entries.append({
-                "text": q,
-                "chunk_idx": chunk_idx,
-                "strategy": "question",
-            })
+            all_search_entries.append(
+                {
+                    "text": q,
+                    "chunk_idx": chunk_idx,
+                    "strategy": "question",
+                }
+            )
 
         # Strategy 3: Conversational rewrite
         rewrite = generate_rewrite(chunk_text)
         if rewrite and len(rewrite) > 20:
-            all_search_entries.append({
-                "text": rewrite,
-                "chunk_idx": chunk_idx,
-                "strategy": "rewrite",
-            })
+            all_search_entries.append(
+                {
+                    "text": rewrite,
+                    "chunk_idx": chunk_idx,
+                    "strategy": "rewrite",
+                }
+            )
 
         # Strategy 4: Entity-relation triplets
         triplets = generate_triplets(chunk_text)
         for t in triplets:
-            all_search_entries.append({
-                "text": t,
-                "chunk_idx": chunk_idx,
-                "strategy": "triplet",
-            })
+            all_search_entries.append(
+                {
+                    "text": t,
+                    "chunk_idx": chunk_idx,
+                    "strategy": "triplet",
+                }
+            )
 
         if (i + 1) % 10 == 0:
             log.info(
                 "Processed %d/%d chunks (%d search entries so far)",
-                i + 1, len(sqco_chunks), len(all_search_entries),
+                i + 1,
+                len(sqco_chunks),
+                len(all_search_entries),
             )
 
     log.info(
         "Generated %d search entries from %d chunks (avg %.1f per chunk)",
-        len(all_search_entries), len(sqco_chunks),
+        len(all_search_entries),
+        len(sqco_chunks),
         len(all_search_entries) / max(len(sqco_chunks), 1),
     )
 
@@ -342,12 +375,16 @@ def build_index(model_path: str, output_dir: str):
     search_texts = [e["text"] for e in all_search_entries]
     log.info("Embedding %d search texts...", len(search_texts))
     search_embeddings = model.encode(
-        search_texts, batch_size=64, show_progress_bar=True, normalize_embeddings=True
+        search_texts,
+        batch_size=64,
+        show_progress_bar=True,
+        normalize_embeddings=True,
+        prompt_name="document",
     )
     search_embeddings = np.array(search_embeddings, dtype=np.float32)
 
     # Load reference hub (pre-computed, no LLM enrichment)
-    ref_metadata, ref_embeddings = load_reference_hub()
+    ref_metadata, ref_embeddings = load_reference_hub(model)
     if ref_embeddings.size > 0:
         norms = np.linalg.norm(ref_embeddings, axis=1, keepdims=True)
         norms[norms == 0] = 1
@@ -365,26 +402,31 @@ def build_index(model_path: str, output_dir: str):
 
     # sq-co enriched vectors
     for i, entry in enumerate(all_search_entries):
-        vector_to_chunk.append({
-            "chunk_idx": entry["chunk_idx"],
-            "strategy": entry["strategy"],
-        })
+        vector_to_chunk.append(
+            {
+                "chunk_idx": entry["chunk_idx"],
+                "strategy": entry["strategy"],
+            }
+        )
     all_vectors_list.append(search_embeddings)
 
     # Reference hub vectors (mapped to their chunk_store entries)
     if ref_embeddings.size > 0:
         for i in range(len(ref_metadata)):
-            vector_to_chunk.append({
-                "chunk_idx": ref_start_idx + i,
-                "strategy": "original",
-            })
+            vector_to_chunk.append(
+                {
+                    "chunk_idx": ref_start_idx + i,
+                    "strategy": "original",
+                }
+            )
         all_vectors_list.append(ref_embeddings)
 
     # Build FAISS index
     all_vectors = np.vstack(all_vectors_list).astype(np.float32)
     log.info("Total vectors: %d (dim=%d)", all_vectors.shape[0], all_vectors.shape[1])
 
-    index = faiss.IndexFlatIP(768)
+    dim = model.get_sentence_embedding_dimension()
+    index = faiss.IndexFlatIP(dim)
     index.add(all_vectors)
     log.info("FAISS index built: %d vectors", index.ntotal)
 
@@ -401,11 +443,14 @@ def build_index(model_path: str, output_dir: str):
         json.dump(vector_to_chunk, f)
 
     elapsed = time.time() - t0
-    log.info("Index saved to %s (%d vectors → %d chunks)", index_path, index.ntotal, len(chunk_store))
+    log.info(
+        "Index saved to %s (%d vectors → %d chunks)", index_path, index.ntotal, len(chunk_store)
+    )
     log.info("Done in %.1fs", elapsed)
 
     # Print strategy breakdown
     from collections import Counter
+
     strats = Counter(e["strategy"] for e in all_search_entries)
     log.info("Strategy breakdown: %s", dict(strats))
 
