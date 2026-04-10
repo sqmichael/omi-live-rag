@@ -520,7 +520,12 @@ async def _llm_call_json(prompt: str, timeout: float) -> str:
             },
         )
         resp.raise_for_status()
-        return resp.json()["message"]["content"].strip()
+        data = resp.json()
+        if "message" in data:
+            return data["message"]["content"].strip()
+        if "choices" in data and data["choices"]:
+            return data["choices"][0]["message"]["content"].strip()
+        raise ValueError(f"unexpected response shape: {list(data.keys())}")
 
 
 async def _run_distill_task(
@@ -1390,7 +1395,11 @@ async def _llm_call(prompt: str, timeout: float = 5.0) -> str:
                 },
             )
             if resp.status_code == 200:
-                return resp.json()["message"]["content"].strip()
+                data = resp.json()
+                if "message" in data:
+                    return data["message"]["content"].strip()
+                if "choices" in data and data["choices"]:
+                    return data["choices"][0]["message"]["content"].strip()
     except Exception as e:
         log.warning("LLM call failed: %s", e)
     return ""
