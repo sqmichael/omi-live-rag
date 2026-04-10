@@ -26,14 +26,16 @@ log = logging.getLogger(__name__)
 
 DEFAULT_EXPORT_PATH = os.path.expanduser("~/omi-live-rag/data/people_export.json")
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/omi-live-rag/data")
-DEFAULT_MODEL_PATH = os.path.expanduser(
-    "~/reference/embedding-finetune/outputs/bge-base-en-v1.5-reference"
+DEFAULT_MODEL_PATH = os.environ.get(
+    "OMI_MODEL_PATH",
+    "Qwen/Qwen3-Embedding-0.6B",
 )
 OLLAMA_URL = os.environ.get("OMI_OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OMI_OLLAMA_MODEL", "gemma4:e2b")
 
 
 # --- Step 1: Export from Neo4j ---
+
 
 async def export_from_neo4j(export_path: str):
     """Export rich profiles from Neo4j to JSON."""
@@ -90,16 +92,18 @@ async def export_from_neo4j(export_path: str):
     # Clean up None values
     people = []
     for r in records:
-        people.append({
-            "person_id": r["person_id"],
-            "name": r["name"] or "",
-            "title": r["title"] or "",
-            "company": r["company"] or "",
-            "skills": [s for s in (r["skills"] or []) if s],
-            "sectors": [s for s in (r["sectors"] or []) if s],
-            "needs": [n for n in (r["needs"] or []) if n],
-            "offers": [o for o in (r["offers"] or []) if o],
-        })
+        people.append(
+            {
+                "person_id": r["person_id"],
+                "name": r["name"] or "",
+                "title": r["title"] or "",
+                "company": r["company"] or "",
+                "skills": [s for s in (r["skills"] or []) if s],
+                "sectors": [s for s in (r["sectors"] or []) if s],
+                "needs": [n for n in (r["needs"] or []) if n],
+                "offers": [o for o in (r["offers"] or []) if o],
+            }
+        )
 
     # Filter out profiles with unusable names
     people = [p for p in people if len(p["name"].strip()) > 2 and not p["name"].startswith("-")]
@@ -109,22 +113,31 @@ async def export_from_neo4j(export_path: str):
         json.dump(people, f, indent=2)
 
     log.info("Saved %d profiles to %s", len(people), export_path)
-    log.info("Sample: %s — %s, skills: %s", people[0]["name"], people[0]["title"], people[0]["skills"][:3])
+    log.info(
+        "Sample: %s — %s, skills: %s",
+        people[0]["name"],
+        people[0]["title"],
+        people[0]["skills"][:3],
+    )
 
 
 # --- Step 2: Build FAISS index ---
 
+
 def llm_generate(prompt: str) -> str:
     """Call Ollama chat API."""
-    data = json.dumps({
-        "model": OLLAMA_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": False,
-        "think": False,
-        "options": {"temperature": 0},
-    }).encode()
+    data = json.dumps(
+        {
+            "model": OLLAMA_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0},
+        }
+    ).encode()
     req = urllib.request.Request(
-        f"{OLLAMA_URL}/api/chat", data=data,
+        f"{OLLAMA_URL}/api/chat",
+        data=data,
         headers={"Content-Type": "application/json"},
     )
     try:
@@ -196,8 +209,9 @@ def build_people_index(export_path: str, model_path: str, output_dir: str):
         people = json.load(f)
     log.info("Loaded %d profiles from %s", len(people), export_path)
 
-    log.info("Loading BGE model from %s", model_path)
+    log.info("Loading Qwen3 model from %s", model_path)
     from sentence_transformers import SentenceTransformer
+
     model = SentenceTransformer(model_path)
     log.info("Model loaded on %s", model.device)
 
@@ -225,39 +239,48 @@ def build_people_index(export_path: str, model_path: str, output_dir: str):
 
         # Strategy 1: Profile text (original)
         profile_text = profile_to_text(person)
-        all_search_entries.append({
-            "text": profile_text,
-            "person_idx": person_idx,
-            "strategy": "profile",
-        })
+        all_search_entries.append(
+            {
+                "text": profile_text,
+                "person_idx": person_idx,
+                "strategy": "profile",
+            }
+        )
 
         # Strategy 2: Retrieval questions (from LLM)
         questions = generate_profile_questions(profile_text)
         for q in questions:
-            all_search_entries.append({
-                "text": q,
-                "person_idx": person_idx,
-                "strategy": "question",
-            })
+            all_search_entries.append(
+                {
+                    "text": q,
+                    "person_idx": person_idx,
+                    "strategy": "question",
+                }
+            )
 
         # Strategy 3: Structured triplets (no LLM needed)
         triplets = generate_profile_triplets(person)
         for t in triplets:
-            all_search_entries.append({
-                "text": t,
-                "person_idx": person_idx,
-                "strategy": "triplet",
-            })
+            all_search_entries.append(
+                {
+                    "text": t,
+                    "person_idx": person_idx,
+                    "strategy": "triplet",
+                }
+            )
 
         if (i + 1) % 50 == 0:
             log.info(
                 "Processed %d/%d profiles (%d search entries)",
-                i + 1, len(people), len(all_search_entries),
+                i + 1,
+                len(people),
+                len(all_search_entries),
             )
 
     log.info(
         "Generated %d search entries from %d profiles (avg %.1f per profile)",
-        len(all_search_entries), len(people),
+        len(all_search_entries),
+        len(people),
         len(all_search_entries) / max(len(people), 1),
     )
 
@@ -265,19 +288,22 @@ def build_people_index(export_path: str, model_path: str, output_dir: str):
     search_texts = [e["text"] for e in all_search_entries]
     log.info("Embedding %d search texts...", len(search_texts))
     embeddings = model.encode(
-        search_texts, batch_size=64, show_progress_bar=True, normalize_embeddings=True
+        search_texts,
+        batch_size=64,
+        show_progress_bar=True,
+        normalize_embeddings=True,
+        prompt_name="document",
     )
     embeddings = np.array(embeddings, dtype=np.float32)
 
     # Build FAISS index
-    index = faiss.IndexFlatIP(768)
+    index = faiss.IndexFlatIP(model.get_sentence_embedding_dimension())
     index.add(embeddings)
     log.info("FAISS people index built: %d vectors", index.ntotal)
 
     # Build vector-to-person mapping
     vector_to_person = [
-        {"person_idx": e["person_idx"], "strategy": e["strategy"]}
-        for e in all_search_entries
+        {"person_idx": e["person_idx"], "strategy": e["strategy"]} for e in all_search_entries
     ]
 
     # Save
@@ -293,17 +319,27 @@ def build_people_index(export_path: str, model_path: str, output_dir: str):
         json.dump(vector_to_person, f)
 
     elapsed = time.time() - t0
-    log.info("People index saved: %d vectors → %d people in %.1fs", index.ntotal, len(people_store), elapsed)
+    log.info(
+        "People index saved: %d vectors → %d people in %.1fs",
+        index.ntotal,
+        len(people_store),
+        elapsed,
+    )
 
     from collections import Counter
+
     strats = Counter(e["strategy"] for e in all_search_entries)
     log.info("Strategy breakdown: %s", dict(strats))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Export Boardy people and build FAISS index")
-    parser.add_argument("--export", action="store_true", help="Export from Neo4j (run on dev-server)")
-    parser.add_argument("--index", action="store_true", help="Build FAISS index (run on media-server)")
+    parser.add_argument(
+        "--export", action="store_true", help="Export from Neo4j (run on dev-server)"
+    )
+    parser.add_argument(
+        "--index", action="store_true", help="Build FAISS index (run on media-server)"
+    )
     parser.add_argument("--export-file", default=DEFAULT_EXPORT_PATH)
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
