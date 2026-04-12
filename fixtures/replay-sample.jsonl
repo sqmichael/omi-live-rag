@@ -1,0 +1,23 @@
+{"cmd": "segment", "text": "yeah thanks for making time", "is_user": false, "speaker": "A", "delay_ms": 0}
+{"cmd": "segment", "text": "so what do you do", "is_user": true, "speaker": "U", "delay_ms": 1200}
+{"cmd": "segment", "text": "I'm a founder, building autonomous trading infrastructure for mid-cap hedge funds", "is_user": false, "speaker": "A", "delay_ms": 2000}
+{"cmd": "segment", "text": "actively looking for a senior ML engineer with strong reinforcement learning background", "is_user": false, "speaker": "A", "delay_ms": 3500}
+{"cmd": "close_window", "delay_ms": 500}
+{"cmd": "reset_cooldowns", "delay_ms": 300}
+{"cmd": "segment", "text": "oh cool, what are you working on now", "is_user": true, "speaker": "U", "delay_ms": 800}
+{"cmd": "segment", "text": "building an AI voice assistant for enterprise customer support", "is_user": false, "speaker": "A", "delay_ms": 2100}
+{"cmd": "segment", "text": "we're 12 engineers raising Series A, need a growth marketer who scaled B2B SaaS from 1 to 10 million ARR", "is_user": false, "speaker": "A", "delay_ms": 3800}
+{"cmd": "close_window", "delay_ms": 500}
+{"cmd": "reset_cooldowns", "delay_ms": 300}
+{"cmd": "segment", "text": "tell me about yourself", "is_user": true, "speaker": "U", "delay_ms": 900}
+{"cmd": "segment", "text": "I run a design agency focused on consumer healthcare, we work with pharma companies on patient-facing digital experiences", "is_user": false, "speaker": "A", "delay_ms": 2400}
+{"cmd": "segment", "text": "currently looking for a clinical research consultant who has worked with FDA submissions in the mental health space", "is_user": false, "speaker": "A", "delay_ms": 3200}
+{"cmd": "close_window", "delay_ms": 500}
+{"cmd": "reset_cooldowns", "delay_ms": 300}
+{"cmd": "segment", "text": "he said what do you do for work in one of those sessions last week", "is_user": true, "speaker": "U", "delay_ms": 1400}
+{"cmd": "reset_cooldowns", "delay_ms": 300}
+{"cmd": "segment", "text": "yesterday at the cafe we sat down and I finally explained the whole deal to him about what you build and ship every single week", "is_user": true, "speaker": "U", "delay_ms": 1500}
+{"cmd": "reset_cooldowns", "delay_ms": 300}
+{"cmd": "segment", "text": "alright boardy boardy", "is_user": true, "speaker": "U", "delay_ms": 900}
+{"cmd": "reset_cooldowns", "delay_ms": 300}
+{"cmd": "segment", "text": "what's up what's up", "is_user": true, "speaker": "U", "delay_ms": 1100}

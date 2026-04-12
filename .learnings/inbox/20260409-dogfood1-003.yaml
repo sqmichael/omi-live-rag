@@ -1,0 +1,20 @@
+id: OBS-20260409-DF1-003
+ts: "2026-04-09"
+category: learning
+project: omi-live-rag
+summary: "Small LLMs (Gemma E2B) cannot distinguish explaining from needing without explicit anti-patterns in prompt"
+observation: |
+  In DOGFOOD-1, 4 of 7 Telegram-sent fires were misreads: Michael explaining a concept
+  was interpreted as expressing a need (multi-model orchestration, supply/demand framework,
+  luxury watch straps, AI replacing admin jobs). Gemma E2B gave 0.6-0.9 confidence to all.
+  The original prompt said "how confident are you that this is a REAL actionable need" but
+  that wasn't enough. Fix required explicit anti-patterns in the prompt:
+  - Explaining/teaching ≠ needing
+  - Describing what you do ≠ seeking help
+  - Hypotheticals ≠ actionable needs
+  - Offering a connection you already know ≠ seeking a match
+  Lesson: small models need negative examples, not just positive intent descriptions.
+  "Return low confidence if not a real need" is too abstract. List the specific failure
+  modes and say "these are NOT needs".
+tags: [gemma, prompt-engineering, intent-detection, small-models, anti-patterns]
+confidence: 0.9

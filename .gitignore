@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+logs/
+.ruff_cache/
+
+# Built artefacts + exported PII — regenerable, large, and contain real
+# names/emails/offers from Boardy's Neo4j. Never commit.
+data/*.index
+data/*.json

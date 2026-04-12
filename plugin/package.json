@@ -1,0 +1,9 @@
+{
+  "name": "omi-live-rag",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "src/index.js",
+  "openclaw": {
+    "extensions": ["./src/index.js"]
+  }
+}

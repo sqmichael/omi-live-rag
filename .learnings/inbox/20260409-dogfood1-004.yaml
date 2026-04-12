@@ -1,0 +1,17 @@
+id: OBS-20260409-DF1-004
+ts: "2026-04-09"
+category: learning
+project: omi-live-rag
+summary: "Omi transcription quality is poor for proper nouns and specific terms — cascading into bad RAG queries"
+observation: |
+  DOGFOOD-1 examples: "Holland Village" → "Holon Village", "luxury watches" → "property
+  luxury", "fire three administrators" (garbled from law firm discussion). These
+  transcription errors cascade: garbled text → bad Gemma distillation → nonsensical
+  match query → irrelevant Boardy results → would-not-forward.
+  This is an upstream Omi/Deepgram issue, not fixable in the pipeline. But better intent
+  detection (confidence gating) can suppress these fires since the garbled text usually
+  doesn't read as an explicit need statement.
+  Implication: the confidence gate is the pipeline's defense against bad transcription.
+  Don't try to fix transcription — just make sure garbled text produces low confidence.
+tags: [omi, transcription, speech-to-text, upstream-quality, confidence-gating]
+confidence: 0.85

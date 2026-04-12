@@ -1,0 +1,16 @@
+id: OBS-20260409-DF1-002
+ts: "2026-04-09"
+category: error
+project: omi-live-rag
+summary: "LLM echoes context format labels back as field values — [S] speaker label returned as need_source"
+observation: |
+  The distillation prompt formats conversation context as [U] and [S] speaker labels.
+  Gemma E2B returned need_source: "S" (echoing the label) instead of "A" or "B" (the
+  valid enum values). The validator rejected "S" and treated the entire JSON response
+  as unparseable, killing 9 of 9 Class A distillations after 15:50.
+  Fix: accept "S" in the valid set and map to "A".
+  Lesson: when an LLM sees labels in context, it will echo those labels in structured
+  output. Either use the SAME labels in the schema as in the context, or explicitly
+  map in the parser. Don't assume the LLM will translate between naming conventions.
+tags: [gemma, prompt-engineering, json-validation, label-echo]
+confidence: 0.95

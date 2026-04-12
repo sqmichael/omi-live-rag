@@ -1,0 +1,14 @@
+[Unit]
+Description=Omi RAG Sidecar (FastAPI + BGE model on GPU)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/omi-live-rag/sidecar
+ExecStart=%h/omi-live-rag/sidecar/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8042
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
