@@ -53,19 +53,17 @@ def llm_generate(prompt: str) -> str:
         {
             "model": OLLAMA_MODEL,
             "messages": [{"role": "user", "content": prompt}],
-            "stream": False,
-            "think": False,
-            "options": {"temperature": 0},
+            "temperature": 0,
         }
     ).encode()
     req = urllib.request.Request(
-        f"{OLLAMA_URL}/api/chat",
+        f"{OLLAMA_URL}/v1/chat/completions",
         data=data,
         headers={"Content-Type": "application/json"},
     )
     try:
         resp = urllib.request.urlopen(req, timeout=30)
-        return json.loads(resp.read())["message"]["content"].strip()
+        return json.loads(resp.read())["choices"][0]["message"]["content"].strip()
     except Exception as e:
         log.warning("LLM call failed: %s", e)
         return ""
