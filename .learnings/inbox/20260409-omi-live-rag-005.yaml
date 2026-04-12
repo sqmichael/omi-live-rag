@@ -1,0 +1,12 @@
+id: OBS-20260409-005
+date: 2026-04-09
+project: omi-live-rag
+category: learning
+source: "Claude Code session, trigger pipeline deployment"
+observation: "OpenClaw webhook endpoint (port 18789) is served by openclaw-gateway, a separate process from openclaw-node. Restarting openclaw-node (systemctl --user restart openclaw-node) does NOT update the plugin serving webhooks. Must restart openclaw-gateway separately (openclaw gateway restart, or systemctl --user restart openclaw-gateway.service after install). The gateway was originally running as a bare process in a login session scope, not managed by systemd."
+context: "During deployment, updated the plugin index.js and restarted openclaw-node three times, but the webhook kept returning the old plugin's response format. ss -tlnp revealed port 18789 was owned by PID 230076 (openclaw-gatewa), not the openclaw-node PID. Required running 'openclaw gateway install' to create a systemd unit, then restart."
+outcome: "Gateway now managed as openclaw-gateway.service (systemd user unit). Future deployments must restart both openclaw-node AND openclaw-gateway when plugin code changes."
+related_files:
+  - ~/.openclaw/extensions/omi-live-rag/src/index.js
+  - ~/.config/systemd/user/openclaw-gateway.service
+  - ~/.config/systemd/user/openclaw-node.service

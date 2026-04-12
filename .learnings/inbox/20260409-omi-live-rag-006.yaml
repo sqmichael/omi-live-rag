@@ -1,0 +1,9 @@
+id: OBS-20260409-006
+date: 2026-04-09
+project: omi-live-rag
+category: pattern
+source: "Claude Code session, codex-exec drift check + code review"
+observation: "codex-exec (GPT-5.2) cannot read local files when bubblewrap sandbox fails (bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted). All exec_command calls fail silently. Workaround: concatenate evidence files and pipe them directly into the codex prompt as text. For code review, pipe the diff; for drift checks, pipe the judge packet + session log + key greps."
+context: "First codex-exec invocation for drift check returned 'ambiguous' because it couldn't read any files. Second invocation with 546 lines of evidence piped in succeeded. Same pattern for code review — piped the diff (98 lines) directly into the prompt."
+outcome: "Always pipe evidence into codex-exec prompts rather than assuming it can read local files. Keep evidence under ~1000 lines to stay within prompt budget."
+related_files: []

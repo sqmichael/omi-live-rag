@@ -59,6 +59,7 @@ settings:
   confidence_floor: 0.55           # Gemma distillation confidence minimum
   distill_timeout_s: 2.0           # httpx timeout on Gemma distillation call
   distill_max_context_tokens: 1500 # cap on input tokens to Gemma (drop oldest)
+  min_matched_chars: 8             # minimum matched span length (find me a = 9)
 
   # --- Rolling buffer + session (Epic 1) ---
   buffer_window_s: 120             # keep segments this old in rolling buffer

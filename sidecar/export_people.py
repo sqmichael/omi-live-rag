@@ -142,7 +142,10 @@ def llm_generate(prompt: str) -> str:
     )
     try:
         resp = urllib.request.urlopen(req, timeout=30)
-        return json.loads(resp.read())["message"]["content"].strip()
+        data = json.loads(resp.read())
+        if "choices" in data:
+            return data["choices"][0]["message"]["content"].strip()
+        return data["message"]["content"].strip()
     except Exception as e:
         log.warning("LLM call failed: %s", e)
         return ""
@@ -247,16 +250,16 @@ def build_people_index(export_path: str, model_path: str, output_dir: str):
             }
         )
 
-        # Strategy 2: Retrieval questions (from LLM)
-        questions = generate_profile_questions(profile_text)
-        for q in questions:
-            all_search_entries.append(
-                {
-                    "text": q,
-                    "person_idx": person_idx,
-                    "strategy": "question",
-                }
-            )
+        if os.environ.get("OMI_SKIP_LLM_QUESTIONS") != "1":
+            questions = generate_profile_questions(profile_text)
+            for q in questions:
+                all_search_entries.append(
+                    {
+                        "text": q,
+                        "person_idx": person_idx,
+                        "strategy": "question",
+                    }
+                )
 
         # Strategy 3: Structured triplets (no LLM needed)
         triplets = generate_profile_triplets(person)

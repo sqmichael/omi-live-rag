@@ -1,0 +1,6 @@
+# FAISS nightly rebuild — 11pm SGT (15:00 UTC)
+# Runs after daily Luma pipeline (2pm + 8pm SGT), before business hours.
+# flock prevents overlapping runs if a previous rebuild is still in progress.
+#
+# Install with: crontab -e  (then paste the line below)
+0 15 * * * flock -n /tmp/faiss-rebuild.lock $HOME/omi-live-rag/scripts/nightly_faiss_rebuild.sh >> $HOME/omi-live-rag/data/rebuild_nightly.log 2>&1 || echo "[$(date '+\%Y-\%m-\%d \%H:\%M:\%S')] SKIPPED: flock could not acquire lock" >> $HOME/omi-live-rag/data/rebuild_nightly.log

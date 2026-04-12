@@ -37,6 +37,9 @@ DEFAULT_MODEL_PATH = os.environ.get(
 DEFAULT_OUTPUT_DIR = os.path.expanduser("~/omi-live-rag/data")
 SQCO_DOCS = os.path.expanduser("~/sq-co/docs")
 CONTENT_DB = os.path.expanduser("~/reference/embedding-finetune/content-store/content_vectors.db")
+# PG content source (preferred over SQLite content_vectors.db)
+# Requires: pip install psycopg2-binary
+PG_DSN = os.environ.get("BOARDY_PG_DSN", "")
 OLLAMA_URL = os.environ.get("OMI_OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OMI_OLLAMA_MODEL", "gemma4:e2b")
 
@@ -237,52 +240,176 @@ def load_sqco_docs() -> list[dict]:
     return all_chunks
 
 
-def load_reference_hub(model) -> tuple[list[dict], np.ndarray]:
-    """Load pre-computed embeddings from content_vectors.db."""
-    if not os.path.exists(CONTENT_DB):
-        log.warning("Content DB not found: %s", CONTENT_DB)
-        return [], np.array([])
+def _load_content_from_pg() -> list[dict] | None:
+    """Load content rows from PG content.content_corpus. Returns None if unavailable."""
+    if not PG_DSN:
+        log.info("BOARDY_PG_DSN not set — skipping PG content source")
+        return None
 
-    conn = sqlite3.connect(CONTENT_DB)
-    rows = conn.execute("""
-        SELECT c.id, c.source, c.title, c.content, c.chunk_index,
-               e.embedding
-        FROM content c
-        JOIN content_map m ON m.content_id = c.id
-        JOIN content_embeddings e ON e.rowid = m.rowid
-    """).fetchall()
-    conn.close()
+    try:
+        import psycopg2
+    except ImportError:
+        log.info("psycopg2 not available — cannot read from PG")
+        return None
 
-    metadata = []
-    embeddings = []
+    try:
+        conn = psycopg2.connect(PG_DSN, connect_timeout=5)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT source_id, source, title, text, chunk_index
+            FROM content.content_corpus
+            ORDER BY source, chunk_index
+        """)
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        log.warning("PG content read failed: %s", e)
+        return None
 
-    for row in rows:
-        cid, source, title, content, chunk_idx, emb_blob = row
-        dim = len(emb_blob) // 4
-        if dim != model.get_sentence_embedding_dimension():
-            log.warning(
-                "Skipping embedding %s: expected %d dims, got %d",
-                cid,
-                model.get_sentence_embedding_dimension(),
-                dim,
-            )
-            continue
-        vec = np.array(struct.unpack(f"{dim}f", emb_blob), dtype=np.float32)
-        embeddings.append(vec)
-        metadata.append(
+    if not rows:
+        log.warning("PG content.content_corpus is empty")
+        return None
+
+    records = []
+    for source_id, source, title, text, chunk_idx in rows:
+        records.append(
             {
-                "source_type": "reference-hub",
-                "file_path": f"reference-hub/{source}/{cid}",
+                "source_id": source_id or "",
+                "source": source or "",
+                "title": title or "",
+                "text": text or "",
                 "chunk_index": chunk_idx or 0,
-                "preview": (content or "")[:500],
-                "title": title or source or cid,
             }
         )
 
-    log.info("Loaded %d pre-computed embeddings from reference hub", len(embeddings))
-    if embeddings:
-        return metadata, np.stack(embeddings)
-    return metadata, np.array([])
+    log.info("Loaded %d content records from PG", len(records))
+    return records
+
+
+def _load_events_from_pg() -> list[dict]:
+    """Load compiled event summaries from PG events table."""
+    if not PG_DSN:
+        log.info("BOARDY_PG_DSN not set — skipping PG events source")
+        return []
+
+    try:
+        import psycopg2
+    except ImportError:
+        log.info("psycopg2 not available — cannot read events from PG")
+        return []
+
+    try:
+        conn = psycopg2.connect(PG_DSN, connect_timeout=5)
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT id, luma_id, event_name, event_date, summary, topics, outcomes
+            FROM events
+            WHERE summary IS NOT NULL AND summary != ''
+            ORDER BY event_date DESC
+        """)
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        log.warning("PG events read failed: %s", e)
+        return []
+
+    if not rows:
+        log.warning("PG events table is empty or has no summaries")
+        return []
+
+    chunks = []
+    for event_id, luma_id, event_name, event_date, summary, topics, outcomes in rows:
+        topics_str = ", ".join(topics) if isinstance(topics, list) else (topics or "")
+        text_lines = [f"Event: {event_name}", f"Date: {event_date}", f"Summary: {summary}"]
+        if topics_str:
+            text_lines.append(f"Topics: {topics_str}")
+        if outcomes:
+            text_lines.append(f"Outcomes: {outcomes}")
+
+        content = "\n".join(text_lines)
+
+        chunks.append(
+            {
+                "text": content,
+                "file_path": f"events/{luma_id or event_id}",
+                "chunk_index": 0,
+                "title": event_name,
+                "preview": content[:500],
+                "source_type": "event",
+            }
+        )
+
+    log.info("Loaded %d compiled events from PG", len(chunks))
+    return chunks
+
+
+def _load_content_from_sqlite() -> list[dict]:
+    """Fallback: load content from legacy content_vectors.db SQLite."""
+    if not os.path.exists(CONTENT_DB):
+        log.warning("Content DB not found: %s", CONTENT_DB)
+        return []
+
+    conn = sqlite3.connect(CONTENT_DB)
+    rows = conn.execute("""
+        SELECT c.id, c.source, c.title, c.content, c.chunk_index
+        FROM content c
+    """).fetchall()
+    conn.close()
+
+    records = []
+    for cid, source, title, content, chunk_idx in rows:
+        records.append(
+            {
+                "source_id": cid or "",
+                "source": source or "",
+                "title": title or "",
+                "text": content or "",
+                "chunk_index": chunk_idx or 0,
+            }
+        )
+
+    log.info("Loaded %d content records from SQLite (legacy fallback)", len(records))
+    return records
+
+
+def load_reference_hub(model) -> tuple[list[dict], np.ndarray]:
+    """Load content from PG (preferred) or SQLite (fallback), embed at build time."""
+    # Try PG first, fall back to SQLite
+    records = _load_content_from_pg()
+    if records is None:
+        records = _load_content_from_sqlite()
+
+    if not records:
+        return [], np.array([])
+
+    # Embed text at build time (replaces pre-computed embeddings from SQLite blobs)
+    texts = [r["text"][:500] for r in records]
+    log.info("Embedding %d reference hub texts...", len(texts))
+    embeddings = model.encode(
+        texts,
+        batch_size=64,
+        show_progress_bar=False,
+        normalize_embeddings=True,
+        prompt_name="document",
+    )
+    embeddings = np.array(embeddings, dtype=np.float32)
+
+    metadata = []
+    for r in records:
+        metadata.append(
+            {
+                "source_type": "reference-hub",
+                "file_path": f"reference-hub/{r['source']}/{r['source_id']}",
+                "chunk_index": r["chunk_index"],
+                "preview": r["text"][:500],
+                "title": r["title"] or r["source"] or r["source_id"],
+            }
+        )
+
+    log.info("Embedded %d reference hub entries", len(metadata))
+    return metadata, embeddings
 
 
 # --- Main build ---
@@ -300,6 +427,10 @@ def build_index(model_path: str, output_dir: str):
 
     # Load sq-co docs with semantic chunking
     sqco_chunks = load_sqco_docs()
+
+    # Load event summaries from PG
+    event_chunks = _load_events_from_pg()
+    sqco_chunks.extend(event_chunks)
 
     # Generate multi-strategy search texts for each chunk
     all_search_entries = []  # list of {"text": searchable_text, "chunk_idx": int, "strategy": str}
