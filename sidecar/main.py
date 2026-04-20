@@ -1697,6 +1697,51 @@ class MatchResponse(BaseModel):
     latency_ms: float | None = None
 
 
+class SearchRequest(BaseModel):
+    text: str
+    top_k: int = 6
+    min_score: float = 0.30
+    source_filter: list[str] | None = None
+
+
+class SearchResult(BaseModel):
+    title: str
+    preview: str
+    source: str
+    source_id: str
+    file_path: str
+    score: float
+
+
+class SearchResponse(BaseModel):
+    results: list[SearchResult]
+    latency_ms: dict
+
+
+class PeopleSearchRequest(BaseModel):
+    text: str
+    top_k: int = 3
+    min_score: float | None = None  # None → use PEOPLE_THRESHOLD
+
+
+class PeerCandidate(BaseModel):
+    person_id: str
+    name: str
+    title: str | None = None
+    company: str | None = None
+    score: float
+    match_sources: list[str] = []
+    offers: list[str] = []
+    skills: list[str] = []
+    zilliz_label: str | None = None
+    linkedin_url: str | None = None
+
+
+class PeopleSearchResponse(BaseModel):
+    candidates: list[PeerCandidate]
+    latency_ms: dict  # {"embed": float, "search": float, "total": float}
+
+
 class HealthResponse(BaseModel):
     status: str
     index_size: int | None = None
@@ -2263,6 +2308,162 @@ async def _handle_document_search(
         source=meta.get("file_path"),
         score=round(best_score, 3),
         latency_ms=round(total_ms, 1),
+    )
+
+
+@app.post("/search", response_model=SearchResponse)
+async def search(req: SearchRequest) -> SearchResponse:
+    """Retrieval endpoint over the document FAISS index with optional
+    source filtering. Unlike /match (which formats a one-liner for voice),
+    /search returns raw ranked chunks for callers that assemble their own
+    prompts (e.g., SQ Content Writer pulling testimonials at draft time).
+    """
+    if state.model is None or state.index is None:
+        raise HTTPException(503, "Model or index not loaded")
+
+    text = req.text.strip()
+    if not text:
+        return SearchResponse(results=[], latency_ms={"embed": 0.0, "search": 0.0})
+
+    t_embed = time.time()
+    query_vec = state.model.encode([text], normalize_embeddings=True, prompt_name="query")
+    query_vec = np.array(query_vec, dtype=np.float32)
+    embed_ms = (time.time() - t_embed) * 1000
+
+    t_search = time.time()
+    if req.source_filter:
+        search_k = state.index.ntotal
+    else:
+        search_k = min(max(req.top_k * 8, 40), state.index.ntotal)
+    scores, indices = state.index.search(query_vec, search_k)
+
+    seen_chunks: set[int] = set()
+    results: list[SearchResult] = []
+
+    for score, vec_idx in zip(scores[0], indices[0]):
+        vec_idx = int(vec_idx)
+        if vec_idx < 0 or float(score) < req.min_score:
+            continue
+
+        if state.vector_map and vec_idx < len(state.vector_map):
+            chunk_idx = state.vector_map[vec_idx].get("chunk_idx", vec_idx)
+        else:
+            chunk_idx = vec_idx
+
+        if chunk_idx in seen_chunks:
+            continue
+        seen_chunks.add(chunk_idx)
+
+        if chunk_idx >= len(state.metadata):
+            continue
+        meta = state.metadata[chunk_idx]
+
+        meta_source = meta.get("source", "")
+        if not meta_source:
+            fp = meta.get("file_path", "")
+            parts = fp.split("/", 2)
+            if len(parts) >= 2 and parts[0] == "reference-hub":
+                meta_source = parts[1]
+
+        if req.source_filter and meta_source not in req.source_filter:
+            continue
+
+        source_id = meta.get("source_id", "")
+        if not source_id:
+            fp = meta.get("file_path", "")
+            parts = fp.split("/", 2)
+            if len(parts) >= 3 and parts[0] == "reference-hub":
+                source_id = parts[2]
+
+        results.append(
+            SearchResult(
+                title=meta.get("title", "") or "",
+                preview=meta.get("preview", "")[:500],
+                source=meta_source,
+                source_id=source_id,
+                file_path=meta.get("file_path", "") or "",
+                score=float(score),
+            )
+        )
+
+        if len(results) >= req.top_k:
+            break
+
+    search_ms = (time.time() - t_search) * 1000
+    return SearchResponse(
+        results=results,
+        latency_ms={"embed": round(embed_ms, 1), "search": round(search_ms, 1)},
+    )
+
+
+@app.post("/search/people", response_model=PeopleSearchResponse)
+async def search_people(req: PeopleSearchRequest) -> PeopleSearchResponse:
+    """Structured people retrieval — counterpart to /search for documents.
+
+    Skips the /match topic classifier (caller already knows it's a people
+    query) and the one-liner formatter (caller assembles its own prompt,
+    e.g. SQ Content Writer offering a named-peer intro in a draft email).
+
+    Returns ranked candidates from FAISS + Zilliz merged via
+    merge_people_results, with LinkedIn URLs attached from the additive map.
+    """
+    if state.model is None:
+        raise HTTPException(503, "Model not loaded")
+
+    t_start = time.time()
+    text = req.text.strip()
+    if not text:
+        return PeopleSearchResponse(
+            candidates=[],
+            latency_ms={"embed": 0.0, "search": 0.0, "total": 0.0},
+        )
+
+    threshold = req.min_score if req.min_score is not None else PEOPLE_THRESHOLD
+
+    t_embed = time.time()
+    query_vec = state.model.encode(
+        [text], normalize_embeddings=True, prompt_name="query"
+    )
+    query_vec = np.array(query_vec, dtype=np.float32)
+    embed_ms = (time.time() - t_embed) * 1000
+
+    t_search = time.time()
+    faiss_task = asyncio.to_thread(search_people_faiss, query_vec, req.top_k * 2)
+    zilliz_task = search_people_zilliz(text, req.top_k * 2)
+    faiss_results, zilliz_results = await asyncio.gather(faiss_task, zilliz_task)
+    search_ms = (time.time() - t_search) * 1000
+
+    merged = merge_people_results(faiss_results, zilliz_results, top_k=req.top_k)
+    merged = [p for p in merged if p.get("score", 0) >= threshold]
+
+    candidates: list[PeerCandidate] = []
+    for p in merged[: req.top_k]:
+        pid = str(p.get("person_id", ""))
+        if not pid or not p.get("name"):
+            continue
+        candidates.append(
+            PeerCandidate(
+                person_id=pid,
+                name=p.get("name", ""),
+                title=p.get("title"),
+                company=p.get("company"),
+                score=float(p.get("score", 0.0)),
+                match_sources=list(p.get("match_sources", []) or []),
+                offers=list(p.get("offers", []) or [])[:5],
+                skills=list(p.get("skills", []) or [])[:5],
+                zilliz_label=p.get("zilliz_label"),
+                linkedin_url=state.linkedin_by_pid.get(pid),
+            )
+        )
+
+    total_ms = (time.time() - t_start) * 1000
+    return PeopleSearchResponse(
+        candidates=candidates,
+        latency_ms={
+            "embed": round(embed_ms, 1),
+            "search": round(search_ms, 1),
+            "total": round(total_ms, 1),
+        },
     )
 
 

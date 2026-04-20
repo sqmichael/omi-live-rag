@@ -399,6 +399,8 @@ def load_reference_hub(model) -> tuple[list[dict], np.ndarray]:
         metadata.append(
             {
                 "source_type": "reference-hub",
+                "source": r.get("source", ""),
+                "source_id": r.get("source_id", ""),
                 "file_path": f"reference-hub/{r['source']}/{r['source_id']}",
                 "chunk_index": r["chunk_index"],
                 "preview": r["text"][:500],
