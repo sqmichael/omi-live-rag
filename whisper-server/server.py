@@ -70,7 +70,7 @@ def get_diarize_pipeline():
     log.info("Loading pyannote diarization pipeline...")
     _diarize_pipeline = Pipeline.from_pretrained(
         "pyannote/speaker-diarization-3.1",
-        use_auth_token=HF_TOKEN,
+        token=HF_TOKEN,
     )
 
     if DEVICE == "cuda":
@@ -97,8 +97,8 @@ def transcribe_audio(audio_data: np.ndarray, language: Optional[str] = None) -> 
         beam_size=5,
         vad_filter=False,
         condition_on_previous_text=False,
-        no_speech_threshold=-1.0,
-        log_prob_threshold=2.4,
+        no_speech_threshold=0.6,
+        log_prob_threshold=-1.0,
     )
 
     segments_list = list(segments_raw)
